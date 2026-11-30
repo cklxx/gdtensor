@@ -15,7 +15,7 @@
 - 一个逻辑张量可能跨多个文件，读的时候要能拼回一个张量。
 - 保存要能安全发布：读的人要么看到完整的新 checkpoint，要么看到旧的，不能读到写了一半的文件；不同格式的完成标记也不一样。
 - 同一份张量在两侧的名字和全局元数据必须对得上，切分方式和落在哪些设备上可以不同；对不上时要报错，不能悄悄读错。
-- 一次读可以在存储和计算之间经过一到两层节点本地缓存；用户希望能用同一套调用表达这条路径，并且在搬之前知道占多少内存、走多少流量。
+- 一次读或写可以在存储和计算之间经过一到两层节点本地缓存；用户希望能用同一套调用表达这条路径，并且在搬之前知道占多少内存、走多少流量。
 
 具体一点的例子是 LAWA：权重由训练集群按当时的并行度写成 checkpoint；事后要对最近 k 个 step 做逐元素平均，而处理往往不在原集群上——临时集群的卡数、切分方式和训练时都不一样，训练时的拓扑信息也未必拿得到。用户希望读、算、写三步都不依赖原集群长什么样：这里读出的是 storage 侧的切分，要落到的是临时集群这份 mesh 上的切分，中间的换算不该由用户写。
 
@@ -23,7 +23,7 @@
 
 本文出现的 DCP 指 PyTorch distributed checkpoint；safetensors 是单文件张量格式；PP stage 指流水线并行的一段。
 
-设计目标是让用户只给出张量清单和两侧的 view（计算侧、存储侧），就能表达读和写；读的同时把 storage 侧的切分换成 compute 侧的切分。核心不决定布局策略，也不做数据的序列化。
+设计目标是让用户只给出张量清单和两侧的 view（计算侧、存储侧），就能表达读和写；读的同时把 storage 侧的切分换成 compute 侧的切分，写时也支持通过缓存层将细碎计算分片聚合成连续段后再落盘。核心不决定布局策略，也不做数据的序列化。
 
 ## 2 心智模型
 
@@ -33,7 +33,7 @@
 |---|---|---|
 | 逻辑层 | 有哪些张量、槽位怎么排 | `DTensorTable`、`NamedDTensor`、`StorageMesh`、`CacheMesh` |
 | 物理层 | 槽位落在哪个文件、什么格式 | `PhysicalLayoutTable`、`DisjointStorageMeshList`、`ContainerFormat` |
-| 执行层 | 怎么把源 range 搬到目标 range | `DTensorRange`、`CopyPlan`、plan、session、accessor、读链 |
+| 执行层 | 怎么把源 range 搬到目标 range | `DTensorRange`、`CopyPlan`、plan、session、accessor、读写链 |
 
 view 是这一模型的句柄：
 
@@ -41,7 +41,7 @@ view 是这一模型的句柄：
 - `StorageDTensorsView`：`tensor_ids` + `DTensorTable[SingleTensorStorageMesh]` + `DTensorDataAccessor[RangeFromStorageView]` + `PhysicalLayoutTable` + `begin_save` / `begin_load`；
 - `CacheDTensorsView`：`tensor_ids` + `DTensorTable[CacheMesh]` + `DTensorDataAccessor[RangeFromCacheView]`。缓存是计算节点上的伴生存储；`RangeFromCacheView` 就是 `RangeFromComputeView`（B.3.1），所以缓存不需要新的 range 类型，也不需要 session 和 `PhysicalLayoutTable`。
 
-三个 view 都有 `tensor_ids`、逻辑表和 accessor。`DTensorsView` 是三支的 oneof：`ComputeDTensorsView | StorageDTensorsView | CacheDTensorsView`；内部的 plan 用它表达读链每一段的两端，对外的 load / save 各自收具体的 view 类型。存储侧多一个物理布局表和 session，原因是文件是多个张量共享的线性容器，而且文件有 header / metadata 需要显式发布；cache 和 compute 都不需要这一层，两者只差 mesh 的参与者：compute 是 rank / `world_size`，cache 是 node / `num_nodes`。带缓存的 load 由读链（`DTensorsReadChain`）描述，执行时拆成若干段，每段是一份 `CopyPlan`，见 5.8。
+三个 view 都有 `tensor_ids`、逻辑表和 accessor。`DTensorsView` 是三支的 oneof：`ComputeDTensorsView | StorageDTensorsView | CacheDTensorsView`；内部的 plan 用它表达读写链每一段的两端，对外的 load / save 各自收具体的 view 类型。存储侧多一个物理布局表和 session，原因是文件是多个张量共享的线性容器，而且文件有 header / metadata 需要显式发布；cache 和 compute 都不需要这一层，两者只差 mesh 的参与者：compute 是 rank / `world_size`，cache 是 node / `num_nodes`。带缓存的 load / save 统一由读写链 `DTensorsRWChain` 描述，执行时拆成若干段，每段是一份 `CopyPlan`，见 5.8。
 
 计算侧的数据处理不走 `GenericDTensor` 本身，而是走 compute/torch 桥：`compute_d_tensors_view_get_gd_tensor` 按 tensor id 取 `GenericDTensor[ComputeMesh]`，`gd_tensor_get_d_tensor` 取出 `torch.DTensor`，处理完用 `gd_tensor_reset_d_tensor` 写回。storage 侧不提供数据处理 API；`GenericDTensor[StorageMesh]` 先经 load 或读链变成 `GenericDTensor[ComputeMesh]`，再进入这座桥。cache 侧也没有数据处理 API：缓存不参与计算，只作为中转被复制。
 
@@ -79,7 +79,7 @@ mesh 相关的 Oneof 分支都是命名类型，所以不带 tag；`type()` 或 
 
 一个张量的单张量 mesh 必须等于多张量 mesh 中该张量所在的那一行：
 
-```bash
+```python
 single_tensor_mesh = multi_tensors_mesh[
   tensor_order_value_of(tensor_id) : tensor_order_value_of(tensor_id) + 1,
   :
@@ -98,16 +98,7 @@ single_tensor_mesh = multi_tensors_mesh[
 - `spatial`：`SpatioCacheMesh`，`num_nodes` 个节点；
 - `concurrency`：`ConcurrencyMesh`，即 `ArrangedMesh["concurrency_width"]`，`concurrency_width` 个并发缓冲槽。
 
-三个维度的放置符是固定搭配，`check_constraints` 拒绝别的组合：`temporal` 和 `concurrency` 一定是 `Shard`，`spatial` 一定是 `Replicate`。原因在 `spatial`：缓存要消减的是读热点。存储侧的数据只有一份，计算侧却可能有 24k 个 rank 都要它，直连时这 24k 个读者全压在存储的那一份上。`spatial` 每一级都用 `Replicate` 放大副本，逐级把读者摊开：
-
-```text
-storage:  Replicate() * ArrangedMesh(1)
-cache 1:  Replicate() * ArrangedMesh(10)
-cache 2:  Replicate() * ArrangedMesh(100)
-compute:  Replicate() * ArrangedMesh(24k)
-```
-
-一级缓存的 10 个节点各从存储读一次；每个一级缓存的副本再被 10 个二级缓存读；二级缓存共 100 份，每份只承担 240 个 rank，是直接访问时 24k 的 1%。这就是“一传十、十传百”。`temporal` 和 `concurrency` 切的是不同的数据片（不同的 step、不同的缓冲槽），不是同一份数据的副本，所以它们是 `Shard`。
+三个维度的放置符由 `check_constraints` 约束：`temporal` 和 `concurrency` 固定为 `Shard`，`spatial` 允许 `Replicate` 或 `Shard`（`DTensorsRWChain` 上，读方向要求 `spatial` 为 `Replicate`，写方向要求 `spatial` 为 `Shard`）。原因在 `spatial`：读侧缓存要消减的是读热点，存储侧数据只有一份，计算侧却可能有 24k 个 rank 都要它，直连时这 24k 个读者全压在存储的那一份上，`spatial` 在读方向逐级用 `Replicate` 放大副本，把读者摊开（一传十、十传百）；而在写方向，`spatial` 使用 `Shard` 让各缓存节点持有互不重叠的数据分片，把细碎计算切片路由并合并为更大的连续段后收敛写盘。`temporal` 和 `concurrency` 切的是不同的数据片（不同的 step、不同的缓冲槽），不是同一份数据的副本，所以它们始终是 `Shard`。
 
 `Replicate` 逐级放大意味着每个节点都留一份完整副本，集群缓存内存会跟着涨；压内存靠 `temporal`：同一块缓存内存在 `num_steps` 个 step 之间复用，`num_steps` 越大摊到每个 step 上的占用越小，`num_steps = 1` 时这块内存只服务一个 step、占用最大。`concurrency` 再把同一个 step 的副本拆成 `concurrency_width` 个缓冲槽：执行层可以在填一个槽的同时读另一个槽，让填充的等待被流水掩盖，槽越多同时在途的段越多。双缓冲只是其中最简单的一种，即 `concurrency_width = 2`；例如 `[Shard(0), Replicate(), Shard(0)]` 配 `TemporalCacheMesh(10) * SpatioCacheMesh(10) * ConcurrencyMesh(2)`，最后一个维度就在当 double buffer 用。
 
@@ -163,28 +154,28 @@ node 和 rank 之间的换算由读链的 `num_ranks_per_node` 给出（5.8）�
 
 ## 5 执行模型
 
-### 5.1 CopyPlan 和 DTensorRange
+### 5.1 `CopyPlan` 和 `DTensorRange`
 
 `DTensorRange` 表示一次复制的一侧：
 
-```bash
+```text
 DTensorRange =
     Oneof
   | RangeFromComputeView
   | RangeFromStorageView
 ```
 
-`CopyPlan` 是 `list[($src DTensorRange, $dst DTensorRange)]`，每一对表示一次源 range 到目标 range 的复制。`CopyPlan` 是唯一的 pair 类型；compute/storage 的差异由 `DTensorRange` 的分支类型表达：`RangeFromComputeView` / `RangeFromStorageView`。cache 一侧用 `RangeFromCacheView`，它就是 `RangeFromComputeView` 的别名（B.3.1），所以 `DTensorRange` 只有两个分支，缓存不引入新的 range 类型。类型上允许四种 branch 组合；具体 plan API 用前置条件限制合法组合：`d_tensors_view_rank_plan_load` 产生 storage→compute，`d_tensors_view_rank_plan_save` 产生 compute→storage，`d_tensors_view_rank_plan_chain_load` 给读链的每一段各产生一份，结果是 `CopyPlanChain`，两端的 view 种类不限。
+`CopyPlan` 是 `list[($src DTensorRange, $dst DTensorRange)]`，每一对表示一次源 range 到目标 range 的复制。`CopyPlan` 是唯一的 pair 类型；compute/storage 的差异由 `DTensorRange` 的分支类型表达：`RangeFromComputeView` / `RangeFromStorageView`。cache 一侧用 `RangeFromCacheView`，它就是 `RangeFromComputeView` 的别名（B.3.1），所以 `DTensorRange` 只有两个分支，缓存不引入新的 range 类型。类型上允许四种 branch 组合；具体 plan API 用前置条件限制合法组合：`d_tensors_view_rank_plan_load` 产生 storage→compute，`d_tensors_view_rank_plan_save` 产生 compute→storage，`d_tensors_view_rank_plan_chain_load` 与 `d_tensors_view_rank_plan_chain_save` 均接收统一的 `DTensorsRWChain` 并按对应方向为每一段各产生一份 `CopyPlan`，返回同构的 `CopyPlanChain`。
 
 ### 5.2 plan API
 
-`d_tensors_view_rank_plan_load`、`d_tensors_view_rank_plan_save` 返回 `Result[CopyPlan]`；`d_tensors_view_rank_plan_chain_load` 返回 `Result[CopyPlanChain]`。三者都是纯函数，不打开 session，负责 range selection。
+`d_tensors_view_rank_plan_load`、`d_tensors_view_rank_plan_save` 返回 `Result[CopyPlan]`；`d_tensors_view_rank_plan_chain_load`、`d_tensors_view_rank_plan_chain_save` 均返回 `Result[CopyPlanChain]`。四者都是纯函数，不打开 session，负责 range selection。
 
-`CopyPlanChain` 与 `DTensorsReadChain` 同构：分支一一对应，但每个分支里的字段不是 view，而是一段数据流的 `CopyPlan`，按数据流顺序排。`Direct` 一个（`src_to_dst`），`OneLayerCached` 两个（`src_to_cache`、`cache_to_dst`），`TwoLayerCached` 三个；`Mixed` 与 `MixedDTensorsReadChain` 对应，每段一条 concrete plan 链。
+`CopyPlanChain` 与 `DTensorsRWChain` 同构：分支一一对应，但每个分支里的字段不是 view，而是一段数据流的 `CopyPlan`，按数据流顺序排。`Direct` 一个（`src_to_dst`），`OneLayerCached` 两个（`src_to_cache`、`cache_to_dst`），`TwoLayerCached` 三个（`src_to_first_cache`、`first_cache_to_second_cache`、`second_cache_to_dst`）；`Mixed` 与多段链对应，每段一条 concrete plan 链。
 
-`d_tensors_view_rank_load`、`d_tensors_view_rank_save`、`d_tensors_view_rank_chain_load` 是不带 plan 的 API，只做薄执行器：调用各自的 plan API，按 `CopyPlan` 执行复制，不重新选择区间。
+`d_tensors_view_rank_load`、`d_tensors_view_rank_save`、`d_tensors_view_rank_chain_load`、`d_tensors_view_rank_chain_save` 是不带 plan 的 API，只做薄执行器：调用各自的 plan API，按 `CopyPlan` 执行复制，不重新选择区间。
 
-读链每一段的 `tensor_ids` 和 `global_tensor_meta` 前置条件放在 `d_tensors_view_rank_plan_chain_load` 的 `Assert` 里；`global_tensor_meta_of` 从 `NamedDTensor` 取出全局 meta，naive 和 reshaped 两支都归到同一个全局 meta。取 `NamedDTensor` 时用 `tensor_order_value_of(d_tensor_table, tensor_id)` 得到列表下标，不能把 `tensor_id` 直接当 `named_d_tensors` 的下标。不带 plan 的 `d_tensors_view_rank_chain_load` 只执行。
+读写链每一段的 `tensor_ids`、端视图方向与 `global_tensor_meta` 前置条件分别放在 `d_tensors_view_rank_plan_chain_load` 和 `d_tensors_view_rank_plan_chain_save` 的 `Assert` 里；`global_tensor_meta_of` 从 `NamedDTensor` 取出全局 meta，naive 和 reshaped 两支都归到同一个全局 meta。取 `NamedDTensor` 时用 `tensor_order_value_of(d_tensor_table, tensor_id)` 得到列表下标，不能把 `tensor_id` 直接当 `named_d_tensors` 的下标。不带 plan 的 `d_tensors_view_rank_chain_load` / `d_tensors_view_rank_chain_save` 只执行。
 
 ### 5.3 偏移：payload 偏移 vs 文件偏移
 
@@ -222,7 +213,7 @@ load：
 3. 对每个 `(src, dst)`：`src` 是 storage range，`dst` 是 compute range；`storage_view.data_accessor.read_to_buffer(src)` 读，`compute_view.data_accessor.write_from_buffer(dst)` 写；
 4. `session.finish()`。
 
-带缓存的读走读链，执行顺序见 5.8。每次 load 本身就把 storage 侧的切分换成 compute 侧的切分，所以核心不再提供单独的换切分 API；写只有 `d_tensors_view_rank_save`。
+带缓存的读走读链，带缓存的写走写链，执行顺序见 5.8。每次 load 本身就把 storage 侧的切分换成 compute 侧的切分，所以核心不再提供单独的换切分 API；写分为直接写 `d_tensors_view_rank_save` 和经由写链聚合的 `d_tensors_view_rank_chain_save`。
 
 check 函数也收 `CopyPlan`，按 range 类型过滤出 compute 或 storage range，再做 disjoint / covering 检查。check 是内部一致性校验，不是 IO API。
 
@@ -309,35 +300,41 @@ must_ok(view.check_constraints())
 
 Python 实现里，build 接口放在 `<ClassName>BuilderMixin`；数据类写成 `class Foo(FooBuilderMixin)`；见附录 C。
 
-### 5.8 读链与缓存
+### 5.8 读写链与缓存
 
-一次 load 可以在 storage 和 compute 之间经过一到两层缓存。缓存由 `CacheDTensorsView` 描述：它落在计算侧的节点上，accessor 用 compute range，所以既没有 session 也没有 `PhysicalLayoutTable`；mesh 的参与者是 node，见 3.4。
+一次 load 可以在 storage 和 compute 之间经过一到两层缓存；对称地，一次 save 也可以在 compute 和 storage 之间经过一到两层缓存。缓存由 `CacheDTensorsView` 描述：它落在计算侧的节点上，accessor 用 compute range，所以既没有 session 也没有 `PhysicalLayoutTable`；mesh 的参与者是 node，见 3.4。
 
-写侧要解决的只是去重：同一份 payload 只写一次。读侧要解决的是热点：同一份存储数据可能有几万个 rank 要读，这部分压力靠存储自身消化不了，只能在计算侧用缓存逐级分担，也就是下面这套读链。`spatial` 每一级都用 `Replicate` 放大副本，把这个读者群逐级摊开，一传十、十传百；代价是内存，靠 `temporal` 在多个 step 之间复用同一块缓存内存、靠 `concurrency` 提供若干缓冲槽让填充和读取重叠（3.4）。
+读侧要解决的是热点：同一份存储数据可能有几万个 rank 要读，这部分压力靠存储自身消化不了，只能在计算侧用缓存逐级分担。`spatial` 在读方向固定为 `Replicate`，逐级放大副本分散读者，一传十、十传百；代价是内存，靠 `temporal` 在多个 step 之间复用同一块缓存内存、靠 `concurrency` 提供若干缓冲槽让填充和读取重叠（3.4）。
 
-`DTensorsReadChain` 描述一次 load 的数据流，分四支；源端 `src` 是 `StorageDTensorsView`，目标端 `dst` 是 `ComputeDTensorsView`：
+写侧除去重（同一份 replicated payload 只写一次）外，当计算端切分在盘上行主序下表现为多段细碎小分片（例如 2D 列切分 `Shard(1)` 造成的逐行跳空，或高 DP/小张量下的大量极短分片）时，缓存沿着 `spatial` 维采用 `Shard` 让各缓存节点持有互不重叠的数据分片，将邻接分片聚合成连续行段或跨卡块并逐级汇聚到 `second_cache` 连续 `pwrite` 落盘，既保留 `gdtensor` 三层 View 与纯函数 `CopyPlan` 抽象，又将小分片随机写转化为顺序连续大块写。
 
-- `DirectDTensorsReadChain`：`src` → `dst`，没有缓存；
-- `OneLayerCachedDTensorsReadChain`：`src` → `cache` → `dst`；
-- `TwoLayerCachedDTensorsReadChain`：`src` → `small_cache` → `big_cache` → `dst`；
-- `MixedDTensorsReadChain`：若干 `DisjointTensorIdsAndReadChain`，每段一条 concrete 链，段的 `tensor_ids` 两两不重叠。
+`DTensorsRWChain` 统一描述一次带缓存 load 或 save 的数据流，分四支：
 
-concrete 链是前三支；`MixedDTensorsReadChain` 的每一段只能放 concrete 链，所以混合不会嵌套。`get_tensor_ids_of_read_chain` 返回整条链覆盖的 tensor id：前三支取 `dst.tensor_ids`；`Mixed` 支按列表顺序拼接各段的 `tensor_ids`。
+- `DirectDTensorsRWChain`：`src` → `dst`，没有缓存；
+- `OneLayerCachedDTensorsRWChain`：`src` → `cache` → `dst`；
+- `TwoLayerCachedDTensorsRWChain`：`src` → `first_cache` → `second_cache` → `dst`；
+- `MixedDTensorsRWChain`：若干 `DisjointTensorIdsAndRWChain`，每段一条 concrete 链，段的 `tensor_ids` 两两不重叠且数据方向一致。
+
+`src` 与 `dst` 为 `(StorageDTensorsView | ComputeDTensorsView)`，读方向 `src` 为 `StorageDTensorsView`、`dst` 为 `ComputeDTensorsView`；写方向 `src` 为 `ComputeDTensorsView`、`dst` 为 `StorageDTensorsView`。concrete 链指前三支；`Mixed` 链的每一段只能放 concrete 链，所以混合不会嵌套。`get_tensor_ids_of_rw_chain`（Python 顶层 `gdtensor.get_chain_tensor_ids`）返回整条 RW 链覆盖的 tensor id：concrete 支取计算侧端点的 `tensor_ids`（与 `src` / `dst` 一致）；`Mixed` 支按列表顺序拼接各段的 `tensor_ids`。
 
 `d_tensors_view_rank_chain_load` 的执行顺序：
 
-1. `plan_chain = d_tensors_view_rank_plan_chain_load(rank, read_chain)`：它按数据流把链拆成段，每段一份 `CopyPlan`，放在与读链同构的 `CopyPlanChain` 里。`Direct` 一段，`OneLayerCached` 两段（`src → cache`、`cache → dst`），`TwoLayerCached` 三段；`Mixed` 先拆成互不重叠的子链，每个子链再拆段。
-2. 逐段执行：执行器按读链和 `plan_chain` 的同构分支取段；每段是一份 `CopyPlan`，里面若干对 range，每对把源 view 的一段 range 搬到目标 view 的一段 range，两端的切分可以不同。session 由 `src` 的 `StorageDTensorsView.begin_load` 提供，cache 和 compute 一侧的段直接用两端 view 的 `data_accessor`。
-3. 段与段按数据流顺序串行执行，前一段成功后才开始后一段；`src` 的 session 在该子链所有段执行完后 `finish`。
+1. `plan_chain = d_tensors_view_rank_plan_chain_load(rank, rw_chain)`：校验 `rw_chain` 为读方向及各段元数据一致，按数据流把链拆成段，每段一份 `CopyPlan`，放在与 `DTensorsRWChain` 同构的 `CopyPlanChain` 里。`Direct` 一段，`OneLayerCached` 两段（`src → cache`、`cache → dst`），`TwoLayerCached` 三段（`src → first_cache → second_cache → dst`）；`Mixed` 先拆成互不重叠的子链，每个子链再拆段。
+2. 逐段执行：执行器按 `DTensorsRWChain` 和 `CopyPlanChain` 的同构分支取段；每段是一份 `CopyPlan`，里面若干对 range，每对把源 view 的一段 range 搬到目标 view 的一段 range，两端的切分可以不同。session 由 `src` 的 `StorageDTensorsView.begin_load` 提供，cache 和 compute 一侧的段直接用两端 view 的 `data_accessor`。
+3. 段与段按数据流顺序推进，前一段准备好后才消费后一段；`src` 的 session 在该子链所有段执行完后 `finish`。
 4. 任一步返回 `Err` 时原样返回那个 `Error`，并 `finish` 已经打开的 session。
 
-`d_tensors_view_rank_chain_load` 是薄执行器：它只按 `CopyPlanChain` 执行、开关 session，不重新选区间。`Direct` 链只有一段，和 `d_tensors_view_rank_load` 做同一件事；两者的区别是读链还能带缓存。
+`d_tensors_view_rank_chain_save` 执行写方向 `DTensorsRWChain`：
 
-三个 `get_stat_*_of_chain_load` 是纯函数：只看链结构和各 view 的 mesh / `GlobalTensorMeta`，不打开 session，也不读 payload。它们返回 `list[int]`，下标是 node id，单位是字节，长度是链里出现的节点数：
+1. `plan_chain = d_tensors_view_rank_plan_chain_save(rank, rw_chain)`：校验 `rw_chain` 为写方向、`CacheMesh.spatial` 为 `Shard`、各段张量与元数据一致，并推导同构 `CopyPlanChain`（`Direct` 一段，`OneLayerCached` 两段，`TwoLayerCached` 三段 `src → first_cache → second_cache → dst`）。
+2. 为每个 concrete 子链打开 `dst.begin_save(rank)`，各计算 rank 按下游 `spatial: Shard` 归属将区间 stage 进底层 cache；同一段的所有指定 producer 到齐且字节全部就位后，才由负责 flush 的本地（或指定服务）rank 读出连续块并写入下一层 `Shard` 节点或最终存储区间。
+3. 每次仅在节点字节预算范围内准入新的写段并在 flush 完成后立即释放预算。所有参与 rank 都参与 `session.commit()`；任一环节失败时向同组 rank 传播精确错误并 `abort()` 已打开的 save session。
 
-- `get_stat_mem_overhead_of_chain_load`：每个 node 上这份缓存占的内存。`temporal` 是复用维，同一块缓存内存在 `num_steps` 个 step 之间复用，所以这个值随 `num_steps` 增大而变小；多一个 `concurrency_width` 缓冲槽就多占一份；
-- `get_stat_outbound_traffic_of_chain_load`：每个 node 发出的字节数；
-- `get_stat_inbound_traffic_of_chain_load`：每个 node 收到的字节数。
+三个 `get_stat_*_of_rw_chain` 是纯函数：只看链结构和各 view 的 mesh / `GlobalTensorMeta`，不打开 session，也不读 payload。它们返回 `list[int]`，下标是 node id，单位是字节，长度是链里出现的节点数：
+
+- `get_stat_mem_overhead_of_rw_chain`：每个 node 上这份缓存占的内存。`temporal` 是复用维，同一块缓存内存在 `num_steps` 个 step 之间复用，所以这个值随 `num_steps` 增大而变小；多一个 `concurrency_width` 缓冲槽就多占一份；
+- `get_stat_outbound_traffic_of_rw_chain`：每个 node 发出的字节数；
+- `get_stat_inbound_traffic_of_rw_chain`：每个 node 收到的字节数。
 
 三个函数按段累加：每段的字节数由该段要搬的张量大小和该段在两侧 mesh 上的分片决定；同时按 node 归属记账，同一 node 内部的段不计流量，跨 node 的段分别计入发送 node 的 outbound 和接收 node 的 inbound。调用方可以先用这三个函数判断缓存装不装得下、流量是否超预算，再决定用哪一支链。
 
@@ -353,13 +350,13 @@ concrete 链是前三支；`MixedDTensorsReadChain` 的每一段只能放 concre
 - `tensor_entries` 里的每个 list，其 leader `TensorComponentPos` 必须出现在 `file_paths` 的键里。
 - 所有 `DisjointStorageMeshList` 里的 mesh 两两不重叠；不同文件的 mesh 也不重叠；每个 slot 最多被一个 mesh 覆盖。
 - 每个空 content slot 占用 0 字节，不贡献物理区间，也不参与 offset 累加；`tensor_entries` 里没有对应的键。
-- 读链要求 `src` 与 `dst` 的 `tensor_ids` 相同，且同一个 `tensor_id` 的 `global_tensor_meta` 相同；placement 和 mesh 可以不同。
+- 读写链要求 `src` 与 `dst` 的 `tensor_ids` 相同，且同一个 `tensor_id` 的 `global_tensor_meta` 相同；placement 和 mesh 可以不同。
 - `CacheDTensorsView.tensor_ids` 与它的 `d_tensor_table` 顺序一致；`data_accessor` 非空。
-- 一条链里 `src.tensor_ids == dst.tensor_ids`；有 cache 时 `cache.tensor_ids` 也相同，两层缓存时 `small_cache` / `big_cache` 的 `tensor_ids` 也相同。
-- 有 cache 时 `num_ranks_per_node * num_nodes == world_size`；cache 的 mesh 展开成 rank 后是 `dst` 的 mesh 的子集，两层缓存时 `small_cache` 的展开结果还是 `big_cache` 的展开结果的子集。
-- cache 张量的放置符按维度固定：`temporal` / `concurrency` 是 `Shard`，`spatial` 是 `Replicate`；只有 `spatial` 维的 node 展开成 rank。
-- `MixedDTensorsReadChain` 各段的 `tensor_ids` 两两不重叠；`DisjointTensorIdsAndReadChain.tensor_ids` 等于 `get_tensor_ids_of_read_chain(它的 read_chain)`。
-- 段只搬运字节，不改写 payload；缓存里的副本和 storage 里的对应区间逐字节相同。
+- 一条链里 `src.tensor_ids == dst.tensor_ids`；有 cache 时 `cache.tensor_ids` 也相同，两层缓存时 `first_cache` / `second_cache` 的 `tensor_ids` 也相同。
+- 有 cache 时 `num_ranks_per_node * num_nodes == world_size`；读方向 `first_cache ⊆ second_cache ⊆ dst`，写方向 `second_cache ⊆ first_cache ⊆ src`。
+- cache 张量的放置符在 `CacheMesh` 中按维度约束：`temporal` / `concurrency` 是 `Shard`，`spatial` 允许 `Replicate` 或 `Shard`；在 `DTensorsRWChain` 上，读方向要求 `spatial` 为 `Replicate`，写方向要求 `spatial` 为 `Shard`；只有 `spatial` 维的 node 展开成 rank。
+- `MixedDTensorsRWChain` 各段的 `tensor_ids` 两两不重叠且数据方向一致；`DisjointTensorIdsAndRWChain.tensor_ids` 等于对应子链的 `get_chain_tensor_ids` 结果。
+- 段只搬运字节，不改写 payload；缓存里的副本和 compute / storage 里的对应区间逐字节相同。
 
 ## 7 用例矩阵
 
@@ -376,38 +373,40 @@ concrete 链是前三支；`MixedDTensorsReadChain` 的每一段只能放 concre
 | 张量跨多个文件 | 一个张量对应多个 list | 两种 session 均可 | 每个 list 的 row slice 是单张量 mesh |
 | replicated 张量只存一份 | 一个非空 list，其余槽为空 | 两种 session 均可 | 不重复写同一份 payload |
 | 读链 storage→compute（直连） | 源一份布局表 + compute mesh | 源端 session | `CopyPlan` 配对；meta 一致 |
+| 写链 compute→storage（直连 / 缓存汇聚） | 目标一份布局表 + compute mesh | 目标 save session | `CopyPlanChain` 配对；相邻碎分片经 `spatial: Shard` 缓存汇聚成连续写 |
 | 单层缓存 load | storage + 一份 cache | 源端 session | 两段按序执行；cache 的 mesh 展开后是 dst 的子集 |
-| 两层缓存 load | storage + small_cache + big_cache | 源端 session | 三段按序执行；small_cache ⊆ big_cache ⊆ dst（展开后） |
-| 缓存只留一个 step（`num_steps = 1`） | cache mesh 的 temporal 取 `ArrangedMesh["num_steps"]`，size 为 1 | 源端 session | 同一块缓存内存只服务一个 step；单 step 占用最大 |
-| 缓存留住 N 个 step（`num_steps = N`） | 同一个 temporal 分支，size 为 N | 源端 session | N 个 step 复用同一块缓存内存；单 step 占用是 1 时的 1/N |
+| 两层缓存 load | storage + first_cache + second_cache | 源端 session | 三段按序执行；`first_cache ⊆ second_cache ⊆ dst`（展开后） |
+| 单层 / 两层缓存 save | compute + cache + storage | 目标 save session | 两段/三段按 `spatial: Shard` 汇聚并在凑齐后 flush；peak <= mem_overhead |
+| 缓存只留一个 step（`num_steps = 1`） | cache mesh 的 temporal 取 `ArrangedMesh["num_steps"]`，size 为 1 | 源端 / 目标 session | 同一块缓存内存只服务一个 step；单 step 占用最大 |
+| 缓存留住 N 个 step（`num_steps = N`） | 同一个 temporal 分支，size 为 N | 源端 / 目标 session | N 个 step 复用同一块缓存内存；单 step 占用是 1 时的 1/N |
 | 读热点消减（spatial 逐级放大） | 各级 cache 的 spatial 都放 `Replicate`，参与数逐级变大 | 源端 session | 存储只被一级缓存读；每个末级缓存承担的读者是 1 / 末级参与数 |
-| 多缓冲（`concurrency_width = n`，2 就是双缓冲） | `StCacheOuterProductMesh` 的 concurrency 维为 n，放置轴 0 的 `Shard` | 源端 session | 一个槽在填、别的槽在读，填充被流水掩盖 |
-| 放置符不合规 | temporal / spatial / concurrency 的放置符不是 shard / replicate / shard | 无 | `check_constraints` 返回 `ConstraintViolationError` |
-| mixed 链 | 按 tensor id 切成互不重叠的子链 | 每段自己的源端 session | 段间 tensor id 不重叠；段内顺序同单支 |
-| 链 load 统计 | 同一份链结构 | 无 | 三个 stats 只看 mesh 和 `GlobalTensorMeta` |
+| 多缓冲（`concurrency_width = n`，2 就是双缓冲） | `StCacheOuterProductMesh` 的 concurrency 维为 n，放置轴 0 的 `Shard` | 源端 / 目标 session | 一个槽在填、别的槽在读，填充被流水掩盖 |
+| 放置符不合规 | temporal / spatial / concurrency 不满足 `Shard` / `(Replicate \| Shard)` / `Shard`，或读写链方向与 `spatial` 不匹配 | 无 | `check_constraints` 返回 `ConstraintViolationError` |
+| mixed 链 | 按 tensor id 切成互不重叠的同方向子链 | 每段自己的源端 / 目标 session | 段间 tensor id 不重叠；段内顺序同单支 |
+| 链 load / save 统计 | 同一份链结构 | 无 | 三个 stats 只看 mesh 和 `GlobalTensorMeta` |
 | 对象存储 multipart | 同一份布局表 | safetensors session 的 multipart 实现 | payload 偏移仍连续；part 边界由 session 处理 |
 | 混格式 | 拆成多次操作，每次一份布局表 | 各自 session | 单个 view / plan 只有一种 format |
 
-`num_steps = 1` 和 `num_steps = N` 是缓存内存复用的两端：取 1 时同一块缓存内存只服务一个 step，单 step 占用最大；取 N 时 N 个 step 复用这块内存，单 step 占用降到 1/N，代价是每个 step 要等轮到自己。另一个开关是 `concurrency_width`：它把同一个 step 的副本拆成几个缓冲槽，2 就是双缓冲，也可以取更多；多一个槽多占一份，换来填充和读取的重叠。`num_steps` / `concurrency_width` 都是 cache mesh 的一部分，所以不同的取值是几份不同的 cache view，不是同一个 view 上可以随时改的字段。选哪一种可以在搬之前用 `get_stat_mem_overhead_of_chain_load` 和两个流量函数算出来（5.8），按内存和流量预算定。
+`num_steps = 1` 和 `num_steps = N` 是缓存内存复用的两端：取 1 时同一块缓存内存只服务一个 step，单 step 占用最大；取 N 时 N 个 step 复用这块内存，单 step 占用降到 1/N，代价是每个 step 要等轮到自己。另一个开关是 `concurrency_width`：它把同一个 step 的副本拆成几个缓冲槽，2 就是双缓冲，也可以取更多；多一个槽多占一份，换来填充和读取的重叠。`num_steps` / `concurrency_width` 都是 cache mesh 的一部分，所以不同的取值是几份不同的 cache view，不是同一个 view 上可以随时改的字段。选哪一种可以在搬之前用 `get_stat_mem_overhead_of_rw_chain` 和两个流量函数算出来（5.8），按内存和流量预算定。
 
 ## 8 IO、实现者与内部边界
 
 | 层 | 内容 | 说明 |
 |---|---|---|
-| IO API | `d_tensors_view_rank_load`、`d_tensors_view_rank_save`、`d_tensors_view_rank_chain_load` | 这三个是跨 view 的搬运；plan 是内部 key function；session 由存储视图提供，格式实现者实现；`d_tensors_view_rank_chain_load` 把读链拆成若干段，每段是一份 `CopyPlan`；单段读和 `d_tensors_view_rank_load` 等价 |
-| 统计与查询 API | `get_tensor_ids_of_read_chain`、`get_stat_mem_overhead_of_chain_load`、`get_stat_outbound_traffic_of_chain_load`、`get_stat_inbound_traffic_of_chain_load` | 纯函数；只看链结构和各 view 的 mesh / `GlobalTensorMeta`，不打开 session，不读 payload |
+| IO API | `d_tensors_view_rank_load`、`d_tensors_view_rank_save`、`d_tensors_view_rank_chain_load`、`d_tensors_view_rank_chain_save` | 这四个是跨 view 的搬运；plan 是内部 key function；session 由存储视图提供，格式实现者实现；`d_tensors_view_rank_chain_*` 把 `DTensorsRWChain` 拆成若干段，每段是一份 `CopyPlan`；单段和 `d_tensors_view_rank_*` 等价 |
+| 统计与查询 API | `get_tensor_ids_of_rw_chain`、`get_stat_mem_overhead_of_rw_chain`、`get_stat_outbound_traffic_of_rw_chain`、`get_stat_inbound_traffic_of_rw_chain` | 纯函数；接收统一 `DTensorsRWChain`；只看链结构和各 view 的 mesh / `GlobalTensorMeta`，不打开 session，不读 payload |
 | 数据处理 API | `compute_d_tensors_view_get_tensor_ids`、`compute_d_tensors_view_get_gd_tensor`、`gd_tensor_make`、`gd_tensor_get_d_tensor`、`gd_tensor_reset_d_tensor` | compute 侧 view 与 `torch.DTensor` 的桥；所有数据处理都走这里；storage 侧和 cache 侧不提供数据处理 API |
 | 构造 API | `d_tensors_view_map` | 只构造 / 转换 view，不做文件 I/O |
 | 类 API | 每个数据 `Object` / `Oneof`（session / access 接口除外）的 `new_*` / `get_*` / `set_*` / `add_*` / `mutable_*` / `clear_*`；build 接口在 `<ClassName>BuilderMixin`，数据类写成 `class Foo(FooBuilderMixin)` | protobuf 风格；不生成 `has_*` / `which_*`，判空用 `get_*() is None`、判分支用 `type(get_*())`；`check_constraints` 在数据类上，递归检查自身和所有嵌套数据 |
-| Helper API | `global_tensor_meta_of`、`tensor_order_value_of`、`file_path_of`、`leader_tensor_component_pos_of`、`is_cache_mesh_subset_of_mesh` | 放已有的 `builder` namespace；不是主要 API，不放顶层；`is_cache_mesh_subset_of_mesh` 供读链的 `Assert` 使用 |
+| Helper API | `global_tensor_meta_of`、`tensor_order_value_of`、`file_path_of`、`leader_tensor_component_pos_of`、`is_cache_mesh_subset_of_mesh`、`legs_of` | 放已有的 `builder` namespace；不是主要 API，不放顶层；`is_cache_mesh_subset_of_mesh` 与 `legs_of` 供读写链校验与规划使用 |
 | 实现者接口 | `StorageSaveSession`、`StorageLoadSession`、`ContainerFormat`、布局构造器、`DTensorDataAccessor` | 格式实现者和布局构造者实现；session 管生命周期、offset，并通过 `init_data_accessor` 提供绑定到该 session 的 data accessor |
-| 内部构造 | `d_tensors_view_rank_plan_load`、`d_tensors_view_rank_plan_save`、`d_tensors_view_rank_plan_chain_load`、`CopyPlan`、`CopyPlanChain`、`DTensorRange`、check 函数 | 内部使用；不是 IO API |
+| 内部构造 | `d_tensors_view_rank_plan_load`、`d_tensors_view_rank_plan_save`、`d_tensors_view_rank_plan_chain_load`、`d_tensors_view_rank_plan_chain_save`、`CopyPlan`、`CopyPlanChain`、`DTensorRange`、check 函数 | 内部使用；不是 IO API |
 
 附录 B 的 API 章节按“IO API / 统计 API / 数据处理 API / 构造 API / 类 API / Helper API / plan API / check API”分类，是为了完整描述核心；调用方需要 IO API、数据处理 API、构造 API 和类 API，Helper API 按需使用。plan API 是内部 key function，check 是内部一致性校验。
 
 ## 9 结论与非目标
 
-计算侧、存储侧和缓存侧共用 `NamedDTensor` / `GenericDTensor` / `NaiveDTensor`，各自只有一个 mesh 概念：`ComputeMesh`、`StorageMesh` 和 `CacheMesh`。缓存是第三种 view：`spatial` 逐级 `Replicate` 放大副本消减读热点，`temporal` / `concurrency` 把峰值内存压回可接受范围；带缓存的读由读链描述，执行时拆成若干次 range 到 range 的复制，所以 `DTensorRange`、`CopyPlan`、plan API 都不为缓存加分支。load 本身就把 storage 侧的切分换成 compute 侧的切分，所以核心不单独提供换切分 API。存储侧多一个 `PhysicalLayoutTable`，因为文件是多个张量共享的线性容器；多一个 session 层，因为文件格式和 header / metadata 需要显式发布。
+计算侧、存储侧和缓存侧共用 `NamedDTensor` / `GenericDTensor` / `NaiveDTensor`，各自只有一个 mesh 概念：`ComputeMesh`、`StorageMesh` 和 `CacheMesh`。缓存是第三种 view：读方向 `spatial` 逐级 `Replicate` 放大副本消减读热点，写方向 `spatial` 使用 `Shard` 先在缓存节点汇聚细碎分片再顺序落盘，`temporal` / `concurrency` 把峰值内存压回可接受范围；带缓存的读写统一由 `DTensorsRWChain` 描述，执行时拆成若干次 range 到 range 的复制，所以 `DTensorRange`、`CopyPlan` 都不为缓存加分支。load 本身就把 storage 侧的切分换成 compute 侧的切分，所以核心不单独提供换切分 API。存储侧多一个 `PhysicalLayoutTable`，因为文件是多个张量共享的线性容器；多一个 session 层，因为文件格式和 header / metadata 需要显式发布。
 
 非目标：
 
@@ -416,7 +415,7 @@ concrete 链是前三支；`MixedDTensorsReadChain` 的每一段只能放 concre
 - 不在核心里实现对象存储 multipart、分布式 barrier、重试；这些在 session / 实现层。
 - 不在核心里决定布局构造策略；对象只保存业务给出的 entry 和属性，拓扑仍由业务层决定。
 - 不在核心里决定缓存的换入换出、预取、淘汰策略，也不决定 `num_steps` 对应哪些 step、缓存放在哪种介质上；这些由业务构造 cache view 和链时决定。
-- 不支持带缓存的写、compute→compute 的换切分、storage→storage 的复制。这三类是按当前需求裁掉的，不是待补的缺口：读链只从 `StorageDTensorsView` 读到 `ComputeDTensorsView`，写只有 `d_tensors_view_rank_save`。
+- 不支持 compute→compute 的换切分、storage→storage 的复制。这两类是按当前需求裁掉的，不是待补的缺口。
 
 ## 10 LAWA 示例
 
@@ -524,7 +523,7 @@ must_ok(io.rank_save(rank, acc_view, out_storage))
 - `d_tensors_view_rank_load` 把每个 checkpoint 读进 compute view；`d_tensors_view_rank_save` 把平均结果写回 storage。
 - 所有 checkpoint 必须覆盖同一组 `tensor_ids`，且同名 tensor 的 `GlobalTensorMeta` 相同；否则对齐后再读，或拒绝。
 - 缺 tensor 或按元素加权时，用额外的 mask / weight `torch.DTensor`；core 不提供专门的归约 API。
-- 需要缓存时把 `io.rank_load(rank, acc_view, ckpt)` 换成 `io.chain_load(rank, chain)`：链由业务按 checkpoint 目录和可用缓存构造，平均逻辑不变。搬之前可以用 `io.chain_stat_mem_overhead` 等三个统计函数判断缓存和流量是否在预算内。
+- 需要缓存时，读侧把 `io.rank_load(rank, acc_view, ckpt)` 换成 `io.chain_load(rank, rw_chain)`，写侧把 `io.rank_save(rank, acc_view, out_storage)` 换成 `io.chain_save(rank, rw_chain)`：链由业务按 checkpoint 目录和可用缓存构造，平均逻辑不变。搬之前可以用 `io.chain_stat_mem_overhead` 等三个统计函数判断缓存和流量是否在预算内。
 - storage 侧没有 LAWA 专用 API；它只提供 load / save，数据处理统一走 5.6 的桥。
 
 ## 附录 A 术语
@@ -551,8 +550,8 @@ must_ok(io.rank_save(rank, acc_view, out_storage))
 | leader component pos | `DisjointStorageMeshList` 的规范键；由 `leader_tensor_component_pos_of` 得到 |
 | `DTensorRange` | 一次复制的一侧；`RangeFromComputeView` 或 `RangeFromStorageView` |
 | `CopyPlan` | 源 range 到目标 range 的列表；唯一的 pair 类型 |
-| plan | 纯函数，生成 `CopyPlan`；读链的 plan 生成 `CopyPlanChain`；都不打开 session |
-| `CopyPlanChain` | 与 `DTensorsReadChain` 同构的计划结构：分支一一对应，每个分支按数据流顺序放该段的 `CopyPlan` |
+| plan | 纯函数，生成 `CopyPlan`；读写链的 plan 均生成 `CopyPlanChain`；都不打开 session |
+| `CopyPlanChain` | 与 `DTensorsRWChain` 同构的计划结构：分支一一对应，每个分支按数据流顺序放该段的 `CopyPlan` |
 | session | 文件生命周期 + offset；save 用 commit / abort，load 用 finish |
 | view（视图） | 张量句柄；`tensor_ids` + `DTensorTable` + accessor，存储侧多物理布局表和 session |
 | mesh（网格） | 张量在参与者维度上的排布；`ComputeMesh` / `StorageMesh` / `CacheMesh` |
@@ -565,10 +564,10 @@ must_ok(io.rank_save(rank, acc_view, out_storage))
 | 读热点（hot spot） | 大量 rank 同时读同一份数据；缓存用 spatial 逐级 `Replicate` 放大副本把它消减掉 |
 | temporal | 缓存的 step 维度；`num_steps` 是 step 数 |
 | spatial | 缓存的空间维度；`num_nodes` 是节点数 |
-| 读链（read chain） | 一次带缓存的 load 的数据流结构；`DTensorsReadChain` |
+| 读写链（RW chain） | 统一表达带缓存 load / save 的双向数据流结构；`DTensorsRWChain` |
 | concrete 链 | 不含 `Mixed` 的链：`Direct` / `OneLayerCached` / `TwoLayerCached` |
-| 段（segment） | 读链拆出来的一段，对应一份 `CopyPlan`：里面每对是源 view 的一段 range 到目标 view 的一段 range |
-| 统计 API | 三个 `get_stat_*_of_chain_load`；纯函数，不打开 session |
+| 段（segment） | 读写链拆出来的一段，对应一份 `CopyPlan`：里面每对是源 view 的一段 range 到目标 view 的一段 range |
+| 统计 API | 三个 `get_stat_*_of_rw_chain`；纯函数，不打开 session |
 | `LiteralMesh` | 显式的 rank 列表，`$max` 是 rank 的排他上界；表示无法用 `ArrangedMesh` 写出的 device mesh |
 | range（区间） | 一段连续字节的定位；`RangeFromComputeView` / `RangeFromStorageView` |
 | accessor | 裸字节读写接口；`DTensorDataAccessor[RangeT]` |
@@ -587,66 +586,117 @@ must_ok(io.rank_save(rank, acc_view, out_storage))
 
 ## 附录 B 类型定义
 
-本附录的类型定义用 viba DSL 写。viba（vibe adt）是给 vibe coding 用的意图描述 DSL，定义见 [lixinqi/viba](https://github.com/lixinqi/viba)。本附录是类型定义清单；设计说明见正文。这里用平铺的 viba 全名，没有 namespace；Python 侧的短名和 namespace 见 C.3。全文的 viba 代码块统一把围栏语言写成 `bash`；那只是高亮，不是 shell 命令。
+本附录的类型定义用 viba DSL 写。viba（vibe adt）是给 vibe coding 用的意图描述 DSL，定义见 [lixinqi/viba](https://github.com/lixinqi/viba)。本附录是类型定义清单；设计说明见正文。这里用平铺的 viba 全名，没有 namespace；Python 侧的短名和 namespace 见 C.3。全文的 viba 代码块统一使用 `viba` 围栏并遵循 `viba.lint` 版式与单定义规范。
 
 ### B.1 API
 
 #### B.1.1 IO APIs
 
-```bash
+##### `d_tensors_view_rank_load`
+
+```viba
 # Thin executor of d_tensors_view_rank_plan_load; range selection lives in
 # the plan API only.
 d_tensors_view_rank_load =
-    Result[void]
+     Result[void]
   <- $rank int
   <- $compute_view ComputeDTensorsView
   <- $storage_view StorageDTensorsView
+```
 
+##### `d_tensors_view_rank_save`
+
+```viba
 # Thin executor of d_tensors_view_rank_plan_save.
 d_tensors_view_rank_save =
-    Result[void]
+     Result[void]
   <- $rank int
   <- $compute_view ComputeDTensorsView
   <- $storage_view StorageDTensorsView
+```
 
-# Thin executor of a read chain. Legs and their ranges come from
+##### `d_tensors_view_rank_chain_load`
+
+```viba
+# Thin executor of a read-direction RW chain. Legs and their ranges come from
 # d_tensors_view_rank_plan_chain_load; this only executes them in order.
 d_tensors_view_rank_chain_load =
-    Result[void]
+     Result[void]
   <- $rank int
-  <- $read_chain DTensorsReadChain
+  <- $rw_chain DTensorsRWChain
+```
+
+##### `d_tensors_view_rank_chain_save`
+
+```viba
+# Thin executor of a write-direction RW chain. Legs and their ranges come from
+# d_tensors_view_rank_plan_chain_save; this only executes them in order.
+d_tensors_view_rank_chain_save =
+     Result[void]
+  <- $rank int
+  <- $rw_chain DTensorsRWChain
 ```
 
 #### B.1.2 Plan APIs
 
-```bash
+##### `d_tensors_view_rank_plan_load`
+
+```viba
 # Internal key function behind d_tensors_view_rank_load. Keep load a thin
 # executor of this plan; range selection must live here only.
 d_tensors_view_rank_plan_load =
-    Result[CopyPlan]
+     Result[CopyPlan]
   <- $rank int
   <- $compute_view ComputeDTensorsView
   <- $storage_view StorageDTensorsView
+```
 
+##### `d_tensors_view_rank_plan_save`
+
+```viba
 # Internal key function behind d_tensors_view_rank_save.
 d_tensors_view_rank_plan_save =
-    Result[CopyPlan]
+     Result[CopyPlan]
   <- $rank int
   <- $compute_view ComputeDTensorsView
   <- $storage_view StorageDTensorsView
+```
 
+##### `d_tensors_view_rank_plan_chain_load`
+
+```viba
 # Internal key function behind d_tensors_view_rank_chain_load. It returns one
-# CopyPlanChain, isomorphic to the read chain: one CopyPlan per leg, in
-# data-flow order. The tensor/meta precondition is checked per leg, and the
-# plan-less executor stays thin. The Assert resolves each tensor id to its row
-# with tensor_order_value_of; tensor_id is never used as a subscript of
+# CopyPlanChain, isomorphic to the read-direction RW chain: one CopyPlan per
+# leg, in data-flow order. The tensor/meta precondition is checked per leg, and
+# the plan-less executor stays thin. The Assert resolves each tensor id to its
+# row with tensor_order_value_of; tensor_id is never used as a subscript of
 # named_d_tensors (see 5.2).
 d_tensors_view_rank_plan_chain_load =
-    Result[CopyPlanChain]
+     Result[CopyPlanChain]
   <- $rank int
-  <- $read_chain DTensorsReadChain
+  <- $rw_chain DTensorsRWChain
   <- Assert[{
-    forall leg in legs_of(read_chain):
+    src is StorageDTensorsView and dst is ComputeDTensorsView and
+    forall leg in legs_of(rw_chain):
+      leg.src.tensor_ids == leg.dst.tensor_ids
+      and forall tensor_id in leg.src.tensor_ids:
+        global_tensor_meta_of(leg.src.d_tensor_table.named_d_tensors[tensor_order_value_of(leg.src.d_tensor_table, tensor_id)])
+        == global_tensor_meta_of(leg.dst.d_tensor_table.named_d_tensors[tensor_order_value_of(leg.dst.d_tensor_table, tensor_id)])
+  }]
+```
+
+##### `d_tensors_view_rank_plan_chain_save`
+
+```viba
+# Internal key function behind d_tensors_view_rank_chain_save. Returns one
+# CopyPlanChain isomorphic to the write-direction RW chain.
+d_tensors_view_rank_plan_chain_save =
+     Result[CopyPlanChain]
+  <- $rank int
+  <- $rw_chain DTensorsRWChain
+  <- Assert[{
+    src is ComputeDTensorsView and dst is StorageDTensorsView and
+    forall leg in legs_of(rw_chain):
       leg.src.tensor_ids == leg.dst.tensor_ids
       and forall tensor_id in leg.src.tensor_ids:
         global_tensor_meta_of(leg.src.d_tensor_table.named_d_tensors[tensor_order_value_of(leg.src.d_tensor_table, tensor_id)])
@@ -656,114 +706,168 @@ d_tensors_view_rank_plan_chain_load =
 
 #### B.1.3 Check APIs
 
-```bash
+##### `check_compute_d_tensors_access_disjoint`
+
+```viba
 check_compute_d_tensors_access_disjoint =
-    Result[void]
+     Result[void]
   <- $d_tensor_table DTensorTable[ComputeMesh]
   <- $copy_plan CopyPlan
+```
 
+##### `check_compute_d_tensors_access_full_covering`
+
+```viba
 check_compute_d_tensors_access_full_covering =
-    Result[void]
+     Result[void]
   <- $d_tensor_table DTensorTable[ComputeMesh]
   <- $copy_plan CopyPlan
+```
 
+##### `check_cache_d_tensors_access_disjoint`
+
+```viba
 check_cache_d_tensors_access_disjoint =
-    Result[void]
+     Result[void]
   <- $d_tensor_table DTensorTable[CacheMesh]
   <- $copy_plan CopyPlan
+```
 
+##### `check_cache_d_tensors_access_full_covering`
+
+```viba
 check_cache_d_tensors_access_full_covering =
-    Result[void]
+     Result[void]
   <- $d_tensor_table DTensorTable[CacheMesh]
   <- $copy_plan CopyPlan
+```
 
+##### `check_storage_d_tensors_access_disjoint`
+
+```viba
 check_storage_d_tensors_access_disjoint =
-    Result[void]
+     Result[void]
   <- $d_tensor_table DTensorTable[SingleTensorStorageMesh]
   <- $physical_layout PhysicalLayoutTable
   <- $file_paths list[str]
   <- $copy_plan CopyPlan
+```
 
+##### `check_storage_d_tensors_access_full_covering`
+
+```viba
 check_storage_d_tensors_access_full_covering =
-    Result[void]
+     Result[void]
   <- $d_tensor_table DTensorTable[SingleTensorStorageMesh]
   <- $physical_layout PhysicalLayoutTable
   <- $file_paths list[str]
   <- $copy_plan CopyPlan
+```
 
+##### `check_storage_mesh_disjoint`
+
+```viba
 check_storage_mesh_disjoint[TensorSlotsMeshT] =
-    Result[void]
+     Result[void]
   <- $lhs StorageMesh[TensorSlotsMeshT]
   <- $rhs StorageMesh[TensorSlotsMeshT]
 ```
 
 #### B.1.4 Compute/Torch APIs
 
-```bash
+##### `compute_d_tensors_view_get_tensor_ids`
+
+```viba
 # List tensor ids in a compute view.
 compute_d_tensors_view_get_tensor_ids =
-    list[str]
+     list[str]
   <- $view ComputeDTensorsView
+```
 
+##### `compute_d_tensors_view_get_gd_tensor`
+
+```viba
 # Get a generic compute tensor by tensor id. Use tensor_order_value_of for
 # the lookup; a missing id returns Err with NotFoundError.
 compute_d_tensors_view_get_gd_tensor =
-    Result[GenericDTensor[ComputeMesh]]
+     Result[GenericDTensor[ComputeMesh]]
   <- $view ComputeDTensorsView
   <- $tensor_id str
+```
 
+##### `gd_tensor_make`
+
+```viba
 # Wrap a torch.DTensor as a generic compute tensor. The torch tensor provides
 # the data, global meta, placements and device mesh; gd_tensor_make converts
 # the device mesh to the viba ComputeMesh.
 gd_tensor_make =
-    GenericDTensor[ComputeMesh]
+     GenericDTensor[ComputeMesh]
   <- $d_tensor torch.DTensor
+```
 
+##### `gd_tensor_get_d_tensor`
+
+```viba
 # Get the underlying torch.DTensor; nil means metadata-only.
 gd_tensor_get_d_tensor =
-    (torch.DTensor | nil)
+     (torch.DTensor | nil)
   <- $gd_tensor GenericDTensor[ComputeMesh]
+```
 
+##### `gd_tensor_reset_d_tensor`
+
+```viba
 # Replace the underlying torch.DTensor.
 gd_tensor_reset_d_tensor =
-    void
+     void
   <- $gd_tensor GenericDTensor[ComputeMesh]
   <- $d_tensor torch.DTensor
 ```
 
 #### B.1.5 View constructors
 
-```bash
+##### `d_tensors_view_map`
+
+```viba
 # Convert each tensor of origin. Callbacks are optional: a nil tensor
 # callback means identity; a nil session callback means skip that session.
 # No range selection.
 d_tensors_view_map =
-       Result[DTensorsView]
+     Result[DTensorsView]
   <- $origin DTensorsView
   <- $map_core DTensorsViewMapCore
 ```
 
 #### B.1.6 Stats APIs
 
-```bash
-# Pure functions over the chain structure: no session is opened and no
-# payload is read. Each result has one entry per node of the chain, indexed
-# by node id, in bytes.
+各函数在读写链结构上纯静态计算，不打开 session 也不读取 payload；返回值按节点 id 索引，单位为字节。
 
+##### `get_stat_mem_overhead_of_rw_chain`
+
+```viba
 # Memory the cache occupies on each node.
-get_stat_mem_overhead_of_chain_load =
-    list[int]
-  <- $read_chain DTensorsReadChain
+get_stat_mem_overhead_of_rw_chain =
+     list[int]
+  <- $rw_chain DTensorsRWChain
+```
 
+##### `get_stat_outbound_traffic_of_rw_chain`
+
+```viba
 # Bytes each node sends out.
-get_stat_outbound_traffic_of_chain_load =
-    list[int]
-  <- $read_chain DTensorsReadChain
+get_stat_outbound_traffic_of_rw_chain =
+     list[int]
+  <- $rw_chain DTensorsRWChain
+```
 
+##### `get_stat_inbound_traffic_of_rw_chain`
+
+```viba
 # Bytes each node takes in.
-get_stat_inbound_traffic_of_chain_load =
-    list[int]
-  <- $read_chain DTensorsReadChain
+get_stat_inbound_traffic_of_rw_chain =
+     list[int]
+  <- $rw_chain DTensorsRWChain
 ```
 
 ### B.2 Entities
@@ -772,21 +876,28 @@ get_stat_inbound_traffic_of_chain_load =
 
 #### B.2.1 Compute side
 
-##### B.2.1.1 ComputeDTensorsView
+##### B.2.1.1 `ComputeDTensorsView`
 
-```bash
+```viba
 ComputeDTensorsView =
     Object
-  * $tensor_ids list[str]
-    # Tensors described by this view; the rank is an API argument, not a field.
-  * $d_tensor_table DTensorTable[ComputeMesh]
-    # Host-side access to the local tensor ranges.
-  * $data_accessor DTensorDataAccessor[RangeFromComputeView]
+  * $tensor_ids (
+        list[str]
+      * { Tensors described by this view; the rank is an API argument, not a field. }
+    )
+  * $d_tensor_table (
+        DTensorTable[ComputeMesh]
+      * { Compute DTensor table ordered consistently with tensor_ids. }
+    )
+  * $data_accessor (
+        DTensorDataAccessor[RangeFromComputeView]
+      * { Host-side access to the local tensor ranges. }
+    )
 ```
 
-##### B.2.1.2 ComputeMesh
+##### B.2.1.2 `ComputeMesh`
 
-```bash
+```viba
 # Branches are named types; no tags, the payload type is the branch.
 ComputeMesh =
     Oneof
@@ -801,55 +912,64 @@ ComputeMesh =
 
 `slot`（槽位）是逻辑概念，不是文件或容器。把存储计划看成一个 `num_tensors × world_size` 的表：每一行是一个张量，每一列是一个全局 rank，每个格子是一个 slot；总 slot 数 = `num_tensors * world_size`。格子可以为空：该 rank 不持有这个张量、这个张量不在该 pp stage，或者它只存一份而其余列留空。同一行的非空格子按列顺序拼接，构成这个张量的存储区域。`StorageMesh` 的 `SlotOuterProductMesh` 分支里，`tensor_slots` 选择行（张量），`content_slots` 选择列（slot）；`content_slots` 是 `ContentSlotsMesh`，即 `LiteralMesh["world_size"] | ArrangedMesh["world_size"]`：`LiteralMesh` 直接给出 rank 列表，`ArrangedMesh` 的 `"world_size"` 是列数。
 
-##### B.2.2.1 StorageDTensorsView
+##### B.2.2.1 `StorageDTensorsView`
 
-```bash
+```viba
 StorageDTensorsView =
     Object
-    # Tensors this view covers; a subset of the storage DTensors.
-  * $tensor_ids list[str]
-    # Storage DTensor table; named_d_tensors order is the header order.
-  * $d_tensor_table DTensorTable[SingleTensorStorageMesh]
-    # Read/write raw storage ranges; the range carries a file path and offset.
-  * $data_accessor DTensorDataAccessor[RangeFromStorageView]
-    # Physical file table; lookup instead of computation.
-  * $physical_layout PhysicalLayoutTable
-    # Create a save session. Example (safetensors): compute relative
-    # data_offsets from tensor sizes/order, serialize and pad the header,
-    # then data_start = 8 + header_len; write the header first and return
-    # the session. Data is written later through data_accessor.
-  * $begin_save (
-        Result[StorageSaveSession]
-      <- $self StorageDTensorsView
-      <- $rank int
+  * $tensor_ids (
+        list[str]
+      * { Tensors this view covers; a subset of the storage DTensors. }
     )
-    # Create a load session. Example (safetensors): open the file and read
-    # its header before any get_file_offset call.
+  * $d_tensor_table (
+        DTensorTable[SingleTensorStorageMesh]
+      * { Storage DTensor table; named_d_tensors order is the header order. }
+    )
+  * $data_accessor (
+        DTensorDataAccessor[RangeFromStorageView]
+      * { Read/write raw storage ranges; the range carries a file path and offset. }
+    )
+  * $physical_layout (
+        PhysicalLayoutTable
+      * { Physical file table; lookup instead of computation. }
+    )
+  * $begin_save (
+        (
+             Result[StorageSaveSession]
+          <- $self StorageDTensorsView
+          <- $rank int
+        )
+      * { Create a save session; safetensors writes header first and returns session. }
+    )
   * $begin_load (
-        Result[StorageLoadSession]
-      <- $self StorageDTensorsView
-      <- $rank int
+        (
+             Result[StorageLoadSession]
+          <- $self StorageDTensorsView
+          <- $rank int
+        )
+      * { Create a load session and read the container header before get_file_offset calls. }
     )
 ```
 
-##### B.2.2.2 PhysicalLayoutTable
+##### B.2.2.2 `PhysicalLayoutTable`
 
-```bash
-ContainerFormat = "safetensors" | "distcp"
-
-TensorComponentPos = $tensor_id str * $rank int
-
+```viba
 # Pure configuration data; produced by a business layout constructor from
 # DTensorTable and the chosen topology / format.
 PhysicalLayoutTable =
     Object
-    # One format for every file in this plan.
-  * $container_format ContainerFormat
-    # TensorComponentPos -> the list that contains it; a missing key means
-    # this tensor has no physical file on this rank.
-  * $tensor_entries dict[TensorComponentPos, DisjointStorageMeshList]
-    # leader TensorComponentPos -> physical file path.
-  * $file_paths dict[TensorComponentPos, $file_path str]
+  * $container_format (
+        ContainerFormat
+      * { One format for every file in this plan. }
+    )
+  * $tensor_entries (
+        dict[TensorComponentPos, DisjointStorageMeshList]
+      * { TensorComponentPos -> the list that contains it; missing means no physical file on this rank. }
+    )
+  * $file_paths (
+        dict[TensorComponentPos, $file_path str]
+      * { Leader TensorComponentPos -> physical file path. }
+    )
   * Hint[{
     1. 系统可能会同时支持多种保存拓扑，比如每个 rank 存一个或多个文件，或者多个 rank 存一个文件，或者每个 pp stage 存一个文件，等等。
     2. 同一个 PhysicalLayoutTable 只对应一种 ContainerFormat；要混格式就拆成多份布局。
@@ -857,29 +977,59 @@ PhysicalLayoutTable =
     4. 查表方式：先在 tensor_entries 里按 TensorComponentPos 找 disjoint_storage_meshes；没有这个键表示没有物理文件；再用 leader_tensor_component_pos_of(disjoint_storage_meshes) 在 file_paths 里找路径。
     5. file_paths 的键必须是某个 DisjointStorageMeshList 的 leader TensorComponentPos；同一个 list 只对应一个路径。
   }]
+```
 
+###### `ContainerFormat`
+
+```viba
+ContainerFormat = "safetensors" | "distcp"
+```
+
+###### `TensorComponentPos`
+
+```viba
+TensorComponentPos =
+    Object
+  * $tensor_id (
+        str
+      * { Global tensor identifier. }
+    )
+  * $rank (
+        int
+      * { Global rank index covering the component slot. }
+    )
+```
+
+###### `leader_tensor_component_pos_of`
+
+```viba
 # Canonical TensorComponentPos of a DisjointStorageMeshList; used as its
 # dict key.
 leader_tensor_component_pos_of =
-    TensorComponentPos
+     TensorComponentPos
   <- $disjoint_storage_meshes DisjointStorageMeshList
+```
 
+###### `file_path_of`
+
+```viba
 # Path for a component pos: tensor_entries[pos] -> list -> leader ->
 # file_paths. A missing key at either step returns Err with NotFoundError.
 file_path_of =
-    Result[str]
+     Result[str]
   <- $layout PhysicalLayoutTable
   <- $pos TensorComponentPos
 ```
 
-##### B.2.2.3 DisjointStorageMeshList
+##### B.2.2.3 `DisjointStorageMeshList`
 
-```bash
+```viba
 DisjointStorageMeshList =
     Object
-    # One logical list per physical file. The meshes inside this list are
-    # disjoint, and meshes from different files are disjoint too.
-  * $disjoint_storage_mesh_list list[MultiTensorsStorageMesh]
+  * $disjoint_storage_mesh_list (
+        list[MultiTensorsStorageMesh]
+      * { One logical list per physical file; meshes inside and across files are disjoint. }
+    )
   * Hint[{
     不同物理文件的 mesh 也互不重叠：每个 slot 最多被一个 mesh 覆盖。
     每个空 content slot 占用 0 字节；空槽不参与 offset 累加，所以 list 里有很多空槽也不会让后续张量的 offset 错位。
@@ -892,25 +1042,50 @@ DisjointStorageMeshList =
   }]
 ```
 
-##### B.2.2.4 StorageMesh
+##### B.2.2.4 `StorageMesh`
 
-```bash
+###### `SingleTensorStorageMesh`
+
+```viba
 SingleTensorStorageMesh = StorageMesh[ArrangedMesh["constant_one"]]
-MultiTensorsStorageMesh = StorageMesh[ArrangedMesh["tensor_count"]]
+```
 
+###### `MultiTensorsStorageMesh`
+
+```viba
+MultiTensorsStorageMesh = StorageMesh[ArrangedMesh["tensor_count"]]
+```
+
+###### `StorageMesh` body
+
+```viba
 # Branches are named types; no tags.
 StorageMesh[TensorSlotsMeshT] =
     Oneof
   | SlotOuterProductMesh[TensorSlotsMeshT]
   | ReshapedMesh[StorageMesh[TensorSlotsMeshT]]
   | SlicedMesh[StorageMesh[TensorSlotsMeshT]]
+```
 
+###### `SlotOuterProductMesh`
+
+```viba
 # The two dimensions: which tensors, which content slots.
 SlotOuterProductMesh[TensorSlotsMeshT] =
     Object
-  * $tensor_slots TensorSlotsMeshT
-  * $content_slots ContentSlotsMesh
+  * $tensor_slots (
+        TensorSlotsMeshT
+      * { Selected tensor rows covered by this storage mesh. }
+    )
+  * $content_slots (
+        ContentSlotsMesh
+      * { Selected content slot columns covered by this storage mesh. }
+    )
+```
 
+###### `ContentSlotsMesh`
+
+```viba
 # Content slot selector: an explicit rank list, or an arranged world_size.
 ContentSlotsMesh =
     Oneof
@@ -918,9 +1093,9 @@ ContentSlotsMesh =
   | ArrangedMesh["world_size"]
 ```
 
-##### B.2.2.5 StorageSaveSession
+##### B.2.2.5 `StorageSaveSession`
 
-```bash
+```viba
 # Interface type; a concrete session (e.g. SafeTensorsSession or
 # DcpTensorsSession) implements get_file_offset / init_data_accessor /
 # commit / abort.
@@ -930,46 +1105,40 @@ ContentSlotsMesh =
 # through DTensorDataAccessor, not through the offset methods directly.
 StorageSaveSession =
     Object
-    # Actual file offset (header/alignment included); valid after begin_save,
-    # before commit/abort. safetensors: 8 + header_len + relative data_offset.
-    # The data_accessor uses contiguous_payload_offset, not this value.
-    # Example: data_start 208 + contiguous offset 100 = actual 308.
-    # Empty slots occupy 0 bytes; offset accumulation skips them.
   * $get_file_offset (
-        Result[int]
-      <- $self StorageSaveSession
-      <- $pos TensorComponentPos
+        (
+             Result[int]
+          <- $self StorageSaveSession
+          <- $pos TensorComponentPos
+        )
+      * { Actual file offset (header/alignment included); valid between begin_save and commit/abort. }
     )
-    # Bind buffer I/O to this session and return the accessor. The accessor
-    # maps RangeFromStorageView.contiguous_payload_offset through this
-    # session's get_file_offset; callers that only hold the session use this
-    # accessor instead of StorageDTensorsView.data_accessor.
   * $init_data_accessor (
-        Result[DTensorDataAccessor[RangeFromStorageView]]
-      <- $self StorageSaveSession
+        (
+             Result[DTensorDataAccessor[RangeFromStorageView]]
+          <- $self StorageSaveSession
+        )
+      * { Bind buffer I/O to this save session and return its data accessor. }
     )
-    # Publish the save, then close the session.
-    # Example (safetensors): fsync model.safetensors.tmp, then rename it to
-    # model.safetensors. Readers see the old file or no file before commit,
-    # and the complete new file after.
-    # Example (distcp): write .metadata.tmp, fsync, then rename it to
-    # .metadata; the presence of .metadata is the checkpoint-complete marker.
-    # If the outcome is unknown, keep payloads; do not delete them.
   * $commit (
-        Result[void]
-      <- $self StorageSaveSession
+        (
+             Result[void]
+          <- $self StorageSaveSession
+        )
+      * { Publish the save (e.g. fsync + rename), then close; keep payloads if outcome is unknown. }
     )
-    # Discard temporary files and close the session. Do not delete payloads
-    # after an uncertain commit; the final path may already exist.
   * $abort (
-        Result[void]
-      <- $self StorageSaveSession
+        (
+             Result[void]
+          <- $self StorageSaveSession
+        )
+      * { Discard temporary files and close; never delete payloads after an uncertain commit. }
     )
 ```
 
-##### B.2.2.6 StorageLoadSession
+##### B.2.2.6 `StorageLoadSession`
 
-```bash
+```viba
 # Interface type; a concrete session (e.g. SafeTensorsSession or
 # DcpTensorsSession) implements get_file_offset / init_data_accessor / finish.
 # Load session has one terminal operation: finish (close). It never
@@ -978,73 +1147,88 @@ StorageSaveSession =
 # through DTensorDataAccessor, not through the offset methods directly.
 StorageLoadSession =
     Object
-    # Actual file offset (header/alignment included); valid after begin_load,
-    # before finish. safetensors: 8 + header_len + relative data_offset.
-    # The data_accessor uses contiguous_payload_offset, not this value.
-    # Example: data_start 208 + contiguous offset 100 = actual 308.
-    # Empty slots occupy 0 bytes; offset accumulation skips them.
   * $get_file_offset (
-        Result[int]
-      <- $self StorageLoadSession
-      <- $pos TensorComponentPos
+        (
+             Result[int]
+          <- $self StorageLoadSession
+          <- $pos TensorComponentPos
+        )
+      * { Actual file offset (header/alignment included); valid between begin_load and finish. }
     )
-    # Bind buffer I/O to this session and return the accessor. The accessor
-    # maps RangeFromStorageView.contiguous_payload_offset through this
-    # session's get_file_offset; callers that only hold the session use this
-    # accessor instead of StorageDTensorsView.data_accessor.
   * $init_data_accessor (
-        Result[DTensorDataAccessor[RangeFromStorageView]]
-      <- $self StorageLoadSession
+        (
+             Result[DTensorDataAccessor[RangeFromStorageView]]
+          <- $self StorageLoadSession
+        )
+      * { Bind buffer I/O to this load session and return its data accessor. }
     )
-    # Close the load session. Example: close file handles; the read-only
-    # side has nothing to publish, so there is no commit here.
   * $finish (
-        Result[void]
-      <- $self StorageLoadSession
+        (
+             Result[void]
+          <- $self StorageLoadSession
+        )
+      * { Close the read-only load session handles. }
     )
 ```
 
 #### B.2.3 Cache side
 
-##### B.2.3.1 CacheDTensorsView
+##### B.2.3.1 `CacheDTensorsView`
 
-```bash
+```viba
 # Node-local companion storage on the compute side. Its range type is
 # RangeFromCacheView, which is RangeFromComputeView (B.3.1), so a cache view
 # needs no session and no PhysicalLayoutTable.
 CacheDTensorsView =
     Object
-    # Tensors cached by this view.
-  * $tensor_ids list[str]
-    # Cache mesh; its participants are nodes, not ranks.
-  * $d_tensor_table DTensorTable[CacheMesh]
-    # Read/write raw cache ranges; same range type as the compute side.
-  * $data_accessor DTensorDataAccessor[RangeFromCacheView]
+  * $tensor_ids (
+        list[str]
+      * { Tensors cached by this view. }
+    )
+  * $d_tensor_table (
+        DTensorTable[CacheMesh]
+      * { Cache mesh tensor table; its participants are nodes, not ranks. }
+    )
+  * $data_accessor (
+        DTensorDataAccessor[RangeFromCacheView]
+      * { Read/write raw cache ranges; same range type as the compute side. }
+    )
 ```
 
 缓存是计算节点上的伴生存储：数据在节点本地，读写不经文件，所以这个 view 的字段和 `ComputeDTensorsView` 相同，只把 mesh 换成 `CacheMesh`。
 
-##### B.2.3.2 CacheMesh
+##### B.2.3.2 `CacheMesh`
 
-```bash
+```viba
 # Branches are named types; no tags.
 CacheMesh =
     Oneof
   | StCacheOuterProductMesh
   | PermutedMesh[CacheMesh]
+```
 
+###### `StCacheOuterProductMesh`
+
+```viba
 # St -- spatiotemporal. Three dimensions: temporal (steps), spatial (nodes)
 # and concurrency (buffer slots).
 StCacheOuterProductMesh =
     Object
-  * $temporal TemporalCacheMesh
-  * $spatial SpatioCacheMesh
-  * $concurrency ConcurrencyMesh
+  * $temporal (
+        TemporalCacheMesh
+      * { Temporal reuse dimension across num_steps steps (placement fixed to Shard). }
+    )
+  * $spatial (
+        SpatioCacheMesh
+      * { Spatial node dimension across num_nodes nodes (Replicate on read, Shard on write). }
+    )
+  * $concurrency (
+        ConcurrencyMesh
+      * { Concurrent buffer slot dimension across concurrency_width slots (placement fixed to Shard). }
+    )
   * Hint[{
-    1. 放置符按维度固定：temporal / concurrency 是 Shard，spatial 是 Replicate；mesh 做了 PermutedMesh 时
-       placements 按同样的顺序排。check_constraints 拒绝别的组合。
-    2. spatial 逐级 Replicate 放大副本，用来消减读热点：存储的一份被少量节点读，这些节点再被更多节点读，
-       读者被摊到更多副本上，所以一传十、十传百。
+    1. 放置符按维度约束：temporal / concurrency 固定为 Shard，spatial 允许 Replicate 或 Shard（读方向为 Replicate，写方向为 Shard）；mesh 做了 PermutedMesh 时 placements 按同样的顺序排。check_constraints 拒绝别的组合。
+    2. spatial 维在读方向逐级 Replicate 放大副本消减读热点（一传十、十传百）；在写方向使用 Shard 让各节点持互不重叠分片并逐级合并为更大连续段。
     3. spatial 各级参与数相乘会让缓存内存暴涨；temporal 让同一块缓存内存在 num_steps 个 step 之间复用，
        concurrency 用 concurrency_width 提供并发缓冲槽，2 对应双缓冲，也可以更多，执行层可以让填充和读取重叠。
     4. temporal / concurrency 切的是不同的数据片（不同 step、不同缓冲槽），不是同一份数据的副本，所以它们是 Shard。
@@ -1052,15 +1236,27 @@ StCacheOuterProductMesh =
     6. ReshapedMesh 保持元素总数不变，所以 temporal 与 spatial 之间的 reshape 只在两侧总数相等时成立；reshape 只改展开顺序，不改放置符。
     7. CacheMesh 没有 SlicedMesh 分支。
   }]
+```
 
+###### `ConcurrencyMesh`
+
+```viba
 ConcurrencyMesh = ArrangedMesh["concurrency_width"]
+```
 
+###### `TemporalCacheMesh`
+
+```viba
 # Temporal dimension; num_steps is the number of steps.
 TemporalCacheMesh =
     Oneof
   | ArrangedMesh["num_steps"]
   | ReshapedMesh[SpatioCacheMesh]
+```
 
+###### `SpatioCacheMesh`
+
+```viba
 # Spatial dimension; num_nodes is the number of nodes.
 SpatioCacheMesh =
     Oneof
@@ -1068,9 +1264,9 @@ SpatioCacheMesh =
   | ReshapedMesh[TemporalCacheMesh]
 ```
 
-##### B.2.3.3 is_cache_mesh_subset_of_mesh
+##### B.2.3.3 `is_cache_mesh_subset_of_mesh`
 
-```bash
+```viba
 # True when every rank covered by lhs is also covered by rhs. A cache mesh
 # is expanded to ranks through its spatial dimension only: node n maps to
 # [n * num_ranks_per_node, (n + 1) * num_ranks_per_node), and the temporal /
@@ -1078,7 +1274,7 @@ SpatioCacheMesh =
 # ranks. rhs is expanded the same way when it is a cache mesh, and is already
 # in ranks when it is a compute mesh. Used by the read chain Assert in B.3.2.
 is_cache_mesh_subset_of_mesh =
-    bool
+     bool
   <- $lhs CacheMesh
   <- $rhs (CacheMesh | ComputeMesh)
   <- $num_ranks_per_node int
@@ -1086,9 +1282,9 @@ is_cache_mesh_subset_of_mesh =
 
 #### B.2.4 Common
 
-##### B.2.4.1 DTensorsView
+##### B.2.4.1 `DTensorsView`
 
-```bash
+```viba
 DTensorsView =
     Oneof
   | ComputeDTensorsView
@@ -1096,176 +1292,264 @@ DTensorsView =
   | CacheDTensorsView
 ```
 
-##### B.2.4.2 DTensorDataAccessor
+##### B.2.4.2 `DTensorDataAccessor`
 
-```bash
+```viba
 DTensorDataAccessor[RangeT] =
     Object
-    # Read one range owned by this view and hand each chunk to the callback.
-    # RangeT is the compute-side or storage-side range; units are bytes.
   * $read_to_buffer (
-         Result[void]
-      <- $global_range RangeT
-      <- $read_to_buffer (Result[void] <- $buffer_ptr int <- $buffer_len int)
+        (
+             Result[void]
+          <- $global_range RangeT
+          <- $read_to_buffer (
+                  Result[void]
+               <- $buffer_ptr int
+               <- $buffer_len int
+             )
+        )
+      * { Read one range owned by this view and hand each byte chunk to the callback. }
     )
-    # Ask the callback for each chunk and write it into one range owned by
-    # this view. RangeT is the compute-side or storage-side range; units are bytes.
   * $write_from_buffer (
-         Result[void]
-      <- $global_range RangeT
-      <- $write_from_buffer (Result[void] <- $buffer_ptr int <- $buffer_len int)
+        (
+             Result[void]
+          <- $global_range RangeT
+          <- $write_from_buffer (
+                  Result[void]
+               <- $buffer_ptr int
+               <- $buffer_len int
+             )
+        )
+      * { Pull each byte chunk from the callback and write it into one range owned by this view. }
     )
 ```
 
-##### B.2.4.3 NamedDTensor
+##### B.2.4.3 `NamedDTensor`
 
-```bash
+```viba
 NamedDTensor[MeshT] =
     Object
-    # Stable tensor name inside its weight namespace.
-  * $global_tensor_id str
-    # Logical tensor view; its metadata is the global tensor metadata.
-  * $d_tensor GenericDTensor[MeshT]
-    # Other module paths that name the same payload.
-  * $alias list[str]
+  * $global_tensor_id (
+        str
+      * { Stable tensor name inside its weight namespace. }
+    )
+  * $d_tensor (
+        GenericDTensor[MeshT]
+      * { Logical tensor view; its metadata is the global tensor metadata. }
+    )
+  * $alias (
+        list[str]
+      * { Other module paths that name the same payload. }
+    )
 ```
 
-##### B.2.4.4 GenericDTensor
+##### B.2.4.4 `GenericDTensor`
 
-```bash
+```viba
 GenericDTensor[MeshT] =
     Oneof
   | NaiveDTensor[MeshT]
   | ReshapedDTensor[MeshT]
+```
 
+###### `ReshapedDTensor`
+
+```viba
 # Element-order-preserving logical reshape; shape must keep the local
 # ownership interval unchanged, otherwise redistribute first.
 ReshapedDTensor[MeshT] =
     Object
-    # Tensor being reshaped.
-  * $underlying_d_tensor NaiveDTensor[MeshT]
-    # Shape of the logical reshape; one entry per tensor dimension.
-  * $shape list[int]
+  * $underlying_d_tensor (
+        NaiveDTensor[MeshT]
+      * { Underlying unreshaped tensor being logically reshaped. }
+    )
+  * $shape (
+        list[int]
+      * { Shape of the logical reshape; one entry per tensor dimension. }
+    )
 ```
 
-##### B.2.4.5 NaiveDTensor
+##### B.2.4.5 `NaiveDTensor`
 
-```bash
+```viba
 NaiveDTensor[MeshT] =
     Object
-    # Full logical tensor metadata.
-  * $global_tensor_meta GlobalTensorMeta
-    # One placement per mesh dimension, in mesh order.
-  * $placements list[Placement]
-    # Mesh this tensor is placed on.
-  * $mesh MeshT
-    # Underlying torch tensor for compute-side processing; nil means
-    # metadata-only. Only compute-side tensors set this; storage-side tensors
-    # keep it nil. Use gd_tensor_get_d_tensor / gd_tensor_reset_d_tensor.
-  * $torch_d_tensor (torch.DTensor | nil)
+  * $global_tensor_meta (
+        GlobalTensorMeta
+      * { Full logical tensor metadata. }
+    )
+  * $placements (
+        list[Placement]
+      * { One placement per mesh dimension, in mesh order. }
+    )
+  * $mesh (
+        MeshT
+      * { Mesh this tensor is placed on. }
+    )
+  * $torch_d_tensor (
+        (torch.DTensor | nil)
+      * { Underlying compute-side torch tensor; nil means metadata-only. }
+    )
 ```
 
-##### B.2.4.6 GlobalTensorMeta
+##### B.2.4.6 `GlobalTensorMeta`
 
-```bash
+```viba
 GlobalTensorMeta =
     Object
-    # Shape of the full logical tensor; one entry per dimension.
-  * $global_shape list[int]
-    # Framework dtype name.
-  * $dtype str
-    # Bytes per element.
-  * $itemsize int
+  * $global_shape (
+        list[int]
+      * { Shape of the full logical tensor; one entry per dimension. }
+    )
+  * $dtype (
+        str
+      * { Framework dtype name. }
+    )
+  * $itemsize (
+        int
+      * { Bytes per element. }
+    )
 ```
 
-##### B.2.4.7 Placement
+##### B.2.4.7 `Placement`
 
-```bash
+```viba
 # Branches are named types; no tags.
 Placement =
     Oneof
   | Shard
   | Replicate
   | Partial
+```
 
+###### `Shard`
+
+```viba
 # One contiguous logical slice along this tensor dimension.
 Shard =
     Object
-  * $axis int
+  * $axis (
+        int
+      * { Non-negative tensor axis index along which the tensor is sharded. }
+    )
+```
 
+###### `Replicate`
+
+```viba
 # Every participant holds the full tensor. Must be a field-less type: the
 # type itself carries the meaning.
 Replicate = Object
+```
 
+###### `Partial`
+
+```viba
 # Every participant holds a reduction contribution; not persistable yet.
 # Must be a field-less type, same as Replicate.
 Partial = Object
 ```
 
-##### B.2.4.8 DTensorTable
+##### B.2.4.8 `DTensorTable`
 
-```bash
+```viba
 DTensorTable[MeshT] =
     Object
-    # Ordered DTensors; list order is the header order.
-  * $named_d_tensors list[NamedDTensor[MeshT]]
+  * $named_d_tensors (
+        list[NamedDTensor[MeshT]]
+      * { Ordered DTensors; list order is the header order. }
+    )
 ```
 
-##### B.2.4.9 GlobalTensorMetaOf
+##### B.2.4.9 `global_tensor_meta_of`
 
-```bash
+```viba
 global_tensor_meta_of[MeshT] =
-    GlobalTensorMeta
+     GlobalTensorMeta
   <- $named_d_tensor NamedDTensor[MeshT]
 ```
 
-##### B.2.4.10 TensorOrderValueOf
+##### B.2.4.10 `tensor_order_value_of`
 
-```bash
+```viba
 # List index of tensor_id in named_d_tensors; a missing id returns Err
 # with NotFoundError.
 tensor_order_value_of[MeshT] =
-    Result[int]
+     Result[int]
   <- $d_tensor_table DTensorTable[MeshT]
   <- $tensor_id str
 ```
 
-##### B.2.4.11 DTensorsViewMapCore
+##### B.2.4.11 `DTensorsViewMapCore`
 
-```bash
+```viba
 # Five optional callbacks for d_tensors_view_map. Compute, storage and cache
 # tensor callbacks are separate because their tensor types differ; storage
 # also converts sessions. A nil tensor callback means identity; a nil session
 # callback means skip that session.
 DTensorsViewMapCore =
     Object
-  * $convert_each_compute_view ((
-          Result[GenericDTensor[ComputeMesh]]
-        <- $tensor GenericDTensor[ComputeMesh]
-      ) | nil)
-  * $convert_each_storage_view ((
-          Result[GenericDTensor[StorageMesh]]
-        <- $tensor GenericDTensor[StorageMesh]
-      ) | nil)
-  * $convert_each_cache_view ((
-          Result[GenericDTensor[CacheMesh]]
-        <- $tensor GenericDTensor[CacheMesh]
-      ) | nil)
-  * $convert_each_storage_load_session ((
-          Result[StorageLoadSession]
-        <- $session StorageLoadSession
-      ) | nil)
-  * $convert_each_storage_save_session ((
-          Result[StorageSaveSession]
-        <- $session StorageSaveSession
-      ) | nil)
+  * $convert_each_compute_view (
+        (
+            Oneof
+          | (
+                 Result[GenericDTensor[ComputeMesh]]
+              <- $tensor GenericDTensor[ComputeMesh]
+            )
+          | nil
+        )
+      * { Optional transform for each compute GenericDTensor; nil keeps identity. }
+    )
+  * $convert_each_storage_view (
+        (
+            Oneof
+          | (
+                 Result[GenericDTensor[StorageMesh]]
+              <- $tensor GenericDTensor[StorageMesh]
+            )
+          | nil
+        )
+      * { Optional transform for each storage GenericDTensor; nil keeps identity. }
+    )
+  * $convert_each_cache_view (
+        (
+            Oneof
+          | (
+                 Result[GenericDTensor[CacheMesh]]
+              <- $tensor GenericDTensor[CacheMesh]
+            )
+          | nil
+        )
+      * { Optional transform for each cache GenericDTensor; nil keeps identity. }
+    )
+  * $convert_each_storage_load_session (
+        (
+            Oneof
+          | (
+                 Result[StorageLoadSession]
+              <- $session StorageLoadSession
+            )
+          | nil
+        )
+      * { Optional transform for each StorageLoadSession; nil skips session conversion. }
+    )
+  * $convert_each_storage_save_session (
+        (
+            Oneof
+          | (
+                 Result[StorageSaveSession]
+              <- $session StorageSaveSession
+            )
+          | nil
+        )
+      * { Optional transform for each StorageSaveSession; nil skips session conversion. }
+    )
 ```
 
-### B.2.5 check_constraints
+### B.2.5 `check_constraints`
 
 每个数据 `Object` / `Oneof`（session / access 接口除外）都有：
 
-```bash
+```viba
 check_constraints = Result[void] <- $self T
 ```
 
@@ -1275,7 +1559,7 @@ check_constraints = Result[void] <- $self T
 |---|---|
 | `ComputeDTensorsView` | `tensor_ids` 与 `d_tensor_table` 的顺序一致；`data_accessor` 非空 |
 | `StorageDTensorsView` | `tensor_ids` 与 `d_tensor_table` 的顺序一致；`physical_layout` 的 entry 的 `tensor_id` 在 table 里；`data_accessor` / `begin_save` / `begin_load` 非空 |
-| `CacheDTensorsView` | `tensor_ids` 与 `d_tensor_table` 的顺序一致；`data_accessor` 非空；每个 cache 张量的 `placements` 与 mesh 三个维度对应：`temporal` / `concurrency` 是 `Shard`，`spatial` 是 `Replicate` |
+| `CacheDTensorsView` | `tensor_ids` 与 `d_tensor_table` 的顺序一致；`data_accessor` 非空；每个 cache 张量的 `placements` 与 mesh 三个维度对应：`temporal` / `concurrency` 是 `Shard`，`spatial` 是 `Replicate` 或 `Shard` |
 | `DTensorTable` | `global_tensor_id` 不重复 |
 | `NamedDTensor` | `global_tensor_id` 非空 |
 | `NaiveDTensor` | `global_tensor_meta` / `placements` / `mesh` 一致；`torch_d_tensor` 可空 |
@@ -1289,14 +1573,14 @@ check_constraints = Result[void] <- $self T
 | `Shard` | `axis >= 0` |
 | `Err` | `value` 非空 |
 | `Ok` / `Replicate` / `Partial` | 只做递归检查；`Ok` 的 `value` 可以是 `None`（`Result[void]`），`Replicate` / `Partial` 没有字段 |
-| `DirectDTensorsReadChain` | `src.tensor_ids == dst.tensor_ids` |
-| `OneLayerCachedDTensorsReadChain` | `src` / `cache` / `dst` 的 `tensor_ids` 相同；`num_ranks_per_node * num_nodes == world_size`；`is_cache_mesh_subset_of_mesh(cache.mesh, dst.mesh, num_ranks_per_node)` |
-| `TwoLayerCachedDTensorsReadChain` | `src` / `small_cache` / `big_cache` / `dst` 的 `tensor_ids` 相同；`num_ranks_per_node * num_nodes == world_size`；`is_cache_mesh_subset_of_mesh(small_cache.mesh, big_cache.mesh, num_ranks_per_node)` 且 `is_cache_mesh_subset_of_mesh(big_cache.mesh, dst.mesh, num_ranks_per_node)` |
-| `MixedDTensorsReadChain` | 各段的 `tensor_ids` 两两不重叠 |
-| `DisjointTensorIdsAndReadChain` | `tensor_ids` 等于 `get_tensor_ids_of_read_chain(read_chain)` |
+| `DirectDTensorsRWChain` | `src` 与 `dst` 分属 `StorageDTensorsView` 与 `ComputeDTensorsView`；`src.tensor_ids == dst.tensor_ids` |
+| `OneLayerCachedDTensorsRWChain` | `src` 与 `dst` 分属存储与计算侧；`src` / `cache` / `dst` 的 `tensor_ids` 相同；读方向 `cache.spatial` 为 `Replicate`，写方向为 `Shard`；`num_ranks_per_node * num_nodes == world_size`；`is_cache_mesh_subset_of_mesh(cache.mesh, compute.mesh, num_ranks_per_node)` |
+| `TwoLayerCachedDTensorsRWChain` | `src` 与 `dst` 分属存储与计算侧；各视图 `tensor_ids` 相同；读方向 `spatial` 为 `Replicate` 且 `first_cache ⊆ second_cache ⊆ dst`，写方向 `spatial` 为 `Shard` 且 `second_cache ⊆ first_cache ⊆ src` |
+| `MixedDTensorsRWChain` | 各段的 `tensor_ids` 两两不重叠；各段数据方向一致 |
+| `DisjointTensorIdsAndRWChain` | `rw_chain` 为 `ConcreteDTensorsRWChain`；`tensor_ids` 等于 `get_tensor_ids_of_rw_chain(rw_chain)` |
 | `ConstraintViolationError` / `CheckFailedError` / `NotFoundError` / `InvalidArgumentError` / `GDTensorIOError` | `msg` 非空 |
 
-`OneLayerCachedDTensorsReadChain` / `TwoLayerCachedDTensorsReadChain` 的 mesh 约束里，`num_nodes` 取 cache mesh 的节点维度，`world_size` 取 `dst` 的 mesh 的参与者总数；展开规则见 3.4。
+`OneLayerCachedDTensorsRWChain` / `TwoLayerCachedDTensorsRWChain` 的 mesh 约束里，`num_nodes` 取 cache mesh 的节点维度，`world_size` 取计算端视图（读方向 `dst` / 写方向 `src`）的 mesh 参与者总数；展开规则见 3.4。
 
 `check_constraints` 不替代 `check_*`：前者递归检查对象自身和所有嵌套数据；后者检查一次 `CopyPlan` 的 disjoint / covering。
 
@@ -1308,151 +1592,280 @@ Python 实现里，`check_constraints` 在数据类 `Foo` 上；build 接口在 
 
 #### B.3.1 Ranges
 
-```bash
+##### `CopyPlan`
+
+```viba
+# One source-to-destination copy; each side is a DTensorRange.
+CopyPlan = list[($src DTensorRange, $dst DTensorRange)]
+```
+
+##### `DTensorRange`
+
+```viba
 # A range on either side of a copy: a compute, storage, or cache view. A
 # cache view uses RangeFromComputeView, so there are only two branches.
 DTensorRange =
     Oneof
   | RangeFromComputeView
   | RangeFromStorageView
+```
 
-# One source-to-destination copy; each side is a DTensorRange.
-CopyPlan = list[(
-  $src DTensorRange,
-  $dst DTensorRange
-)]
+##### `RangeFromCacheView`
 
-RangeFromComputeView =
-    Object
-  * $global_tensor_id str
-  * $global_tensor_offset int
-  * $size int
-
+```viba
 # A cache range is a compute range: the cache lives on the compute side and
 # its accessor takes the same range type, so DTensorRange has no cache
 # branch.
 RangeFromCacheView = RangeFromComputeView
-
-RangeFromStorageView =
-    Object
-  * $file_path str
-    # Offset in the contiguous payload region of this file: all payloads
-    # are assumed contiguous, and empty slots occupy 0 bytes. It is derived
-    # from slots, global meta and rank; it is not the file offset (header
-    # and alignment are not included).
-    # Example: A0=100, A1=empty, A2=100, B0=200 in one file gives
-    #   contiguous offsets A0=0, A2=100, B0=200; A1 has no range.
-    #   With data_start=208, actual file offsets are 208, 308, 408.
-  * $contiguous_payload_offset int
-  * $size int
 ```
 
-#### B.3.2 读链
+##### `RangeFromComputeView`
 
-```bash
-DTensorsReadChain =
+```viba
+RangeFromComputeView =
+    Object
+  * $global_tensor_id (
+        str
+      * { Global tensor identifier on the compute or cache side. }
+    )
+  * $global_tensor_offset (
+        int
+      * { Byte offset inside the global logical tensor. }
+    )
+  * $size (
+        int
+      * { Byte length of this slice. }
+    )
+```
+
+##### `RangeFromStorageView`
+
+```viba
+RangeFromStorageView =
+    Object
+  * $file_path (
+        str
+      * { Path of the backing container file. }
+    )
+  * $contiguous_payload_offset (
+        int
+      * { Byte offset in the contiguous payload region (empty slots are 0 bytes; excludes header/alignment). }
+    )
+  * $size (
+        int
+      * { Byte length of this storage slice. }
+    )
+```
+
+#### B.3.2 读写链
+
+##### `DTensorsRWChain`
+
+```viba
+DTensorsRWChain =
     Oneof
-  | DirectDTensorsReadChain
-  | OneLayerCachedDTensorsReadChain
-  | TwoLayerCachedDTensorsReadChain
-  | MixedDTensorsReadChain
+  | DirectDTensorsRWChain
+  | OneLayerCachedDTensorsRWChain
+  | TwoLayerCachedDTensorsRWChain
+  | MixedDTensorsRWChain
+```
 
-# Tensor ids covered by the chain: dst.tensor_ids for the concrete branches;
-# the concatenation of the segments in list order for Mixed.
-get_tensor_ids_of_read_chain =
-    list[str]
-  <- $read_chain DTensorsReadChain
+##### `get_tensor_ids_of_rw_chain`
 
+```viba
+# Tensor ids covered by the chain: compute endpoint's tensor_ids for the
+# concrete branches; the concatenation of the segments in list order for Mixed.
+get_tensor_ids_of_rw_chain =
+     list[str]
+  <- $rw_chain DTensorsRWChain
+```
+
+##### `legs_of`
+
+```viba
 # Views at the two ends of each leg, in data-flow order: Direct gives one
 # pair (src, dst); OneLayerCached gives (src, cache) and (cache, dst);
 # TwoLayerCached gives three pairs; Mixed concatenates its segments' pairs.
 legs_of =
-    list[($src DTensorsView, $dst DTensorsView)]
-  <- $read_chain DTensorsReadChain
+     list[($src DTensorsView, $dst DTensorsView)]
+  <- $rw_chain DTensorsRWChain
+```
 
-# A concrete chain has no Mixed branch, so a Mixed chain does not nest.
-ConcreteDTensorsReadChain =
-    Oneof
-  | DirectDTensorsReadChain
-  | OneLayerCachedDTensorsReadChain
-  | TwoLayerCachedDTensorsReadChain
+##### `MixedDTensorsRWChain`
 
-MixedDTensorsReadChain =
+```viba
+MixedDTensorsRWChain =
     Object
-  * $disjoint_tensor_ids_and_read_chain_list list[DisjointTensorIdsAndReadChain]
+  * $disjoint_tensor_ids_and_rw_chain_list (
+        list[DisjointTensorIdsAndRWChain]
+      * { Disjoint tensor-id segments paired with their concrete RW chains. }
+    )
   * Assert[{
       let tensor_ids = [
         x
-        for segment in disjoint_tensor_ids_and_read_chain_list
-        for x in get_tensor_ids_of_read_chain(segment.read_chain)
+        for segment in disjoint_tensor_ids_and_rw_chain_list
+        for x in get_tensor_ids_of_rw_chain(segment.rw_chain)
       ]
       check len(tensor_ids) == len(set(tensor_ids))
+      and all segment directions match (all read or all write)
     }]
+```
 
-DisjointTensorIdsAndReadChain =
+##### `DisjointTensorIdsAndRWChain`
+
+```viba
+DisjointTensorIdsAndRWChain =
     Object
-  * $tensor_ids list[str]
-  * $read_chain ConcreteDTensorsReadChain
+  * $tensor_ids (
+        list[str]
+      * { Disjoint subset of tensor ids covered by rw_chain. }
+    )
+  * $rw_chain (
+        ConcreteDTensorsRWChain
+      * { Concrete RW chain handling this tensor subset. }
+    )
   * Assert[{
-      tensor_ids == get_tensor_ids_of_read_chain(read_chain)
+      tensor_ids == get_tensor_ids_of_rw_chain(rw_chain)
     }]
+```
 
-DirectDTensorsReadChain =
+##### `ConcreteDTensorsRWChain`
+
+```viba
+# A concrete chain has no Mixed branch, so a Mixed chain does not nest.
+ConcreteDTensorsRWChain =
+    Oneof
+  | DirectDTensorsRWChain
+  | OneLayerCachedDTensorsRWChain
+  | TwoLayerCachedDTensorsRWChain
+```
+
+##### `DirectDTensorsRWChain`
+
+```viba
+DirectDTensorsRWChain =
     Object
-  * $src StorageDTensorsView
-  * $dst ComputeDTensorsView
+  * $src (
+        (
+            Oneof
+          | StorageDTensorsView
+          | ComputeDTensorsView
+        )
+      * { Source endpoint view (Storage on read, Compute on write). }
+    )
+  * $dst (
+        (
+            Oneof
+          | StorageDTensorsView
+          | ComputeDTensorsView
+        )
+      * { Destination endpoint view (Compute on read, Storage on write). }
+    )
   * Assert[{
-      src.tensor_ids == dst.tensor_ids
+      src and dst pair StorageDTensorsView and ComputeDTensorsView
+      and src.tensor_ids == dst.tensor_ids
     }]
+```
 
+##### `OneLayerCachedDTensorsRWChain`
+
+```viba
 # data-flow: src -> cache -> dst
-OneLayerCachedDTensorsReadChain =
+OneLayerCachedDTensorsRWChain =
     Object
-  * $src StorageDTensorsView
-  * $cache CacheDTensorsView
-  * $dst ComputeDTensorsView
-  * $num_ranks_per_node int
+  * $src (
+        (
+            Oneof
+          | StorageDTensorsView
+          | ComputeDTensorsView
+        )
+      * { Source endpoint view (Storage on read, Compute on write). }
+    )
+  * $cache (
+        CacheDTensorsView
+      * { Single-layer cache view on compute nodes (spatial Replicate on read, Shard on write). }
+    )
+  * $dst (
+        (
+            Oneof
+          | StorageDTensorsView
+          | ComputeDTensorsView
+        )
+      * { Destination endpoint view (Compute on read, Storage on write). }
+    )
+  * $num_ranks_per_node (
+        int
+      * { Number of compute ranks per physical node. }
+    )
   * Hint[{
-      假定就是伴生存储：cache 仍然最终落在计算侧的节点上，只是视角不同。
+      cache 落在计算侧的节点上：
       ComputeDTensorsView 的视角是 rank / world_size；
       CacheDTensorsView 的视角是 node / num_nodes；
       node n 覆盖 rank 区间 [n * num_ranks_per_node, (n + 1) * num_ranks_per_node)。
     }]
   * Assert[{
-      check num_ranks_per_node * num_nodes == world_size
-      check src.tensor_ids == cache.tensor_ids == dst.tensor_ids
-      check is_cache_mesh_subset_of_mesh(
-        cache.mesh, dst.mesh, num_ranks_per_node
+      src and dst pair StorageDTensorsView and ComputeDTensorsView
+      and num_ranks_per_node * num_nodes == world_size
+      and src.tensor_ids == cache.tensor_ids == dst.tensor_ids
+      and is_cache_mesh_subset_of_mesh(
+        cache.mesh, (dst if read else src).mesh, num_ranks_per_node
       )
     }]
+```
 
-# data-flow: src -> small_cache -> big_cache -> dst
-TwoLayerCachedDTensorsReadChain =
+##### `TwoLayerCachedDTensorsRWChain`
+
+```viba
+# data-flow: src -> first_cache -> second_cache -> dst
+TwoLayerCachedDTensorsRWChain =
     Object
-  * $src StorageDTensorsView
-  * $small_cache CacheDTensorsView
-  * $big_cache CacheDTensorsView
-  * $dst ComputeDTensorsView
-  * $num_ranks_per_node int
+  * $src (
+        (
+            Oneof
+          | StorageDTensorsView
+          | ComputeDTensorsView
+        )
+      * { Source endpoint view (Storage on read, Compute on write). }
+    )
+  * $first_cache (
+        CacheDTensorsView
+      * { First cache layer along data flow (small on read, big on write). }
+    )
+  * $second_cache (
+        CacheDTensorsView
+      * { Second cache layer along data flow (big on read, small on write). }
+    )
+  * $dst (
+        (
+            Oneof
+          | StorageDTensorsView
+          | ComputeDTensorsView
+        )
+      * { Destination endpoint view (Compute on read, Storage on write). }
+    )
+  * $num_ranks_per_node (
+        int
+      * { Number of compute ranks per physical node. }
+    )
   * Hint[{
-      假定就是伴生存储：两层 cache 仍然最终落在计算侧的节点上，只是视角和容量不同。
-      ComputeDTensorsView 的视角是 rank / world_size；
-      CacheDTensorsView 的视角是 node / num_nodes；
-      node n 覆盖 rank 区间 [n * num_ranks_per_node, (n + 1) * num_ranks_per_node)。
+      两层 cache 均落在计算侧节点上，按数据流顺序排列：
+      读方向 src(Storage) -> first_cache(small) -> second_cache(big) -> dst(Compute)；
+      写方向 src(Compute) -> first_cache(big) -> second_cache(small) -> dst(Storage)。
     }]
   * Assert[{
-      check num_ranks_per_node * num_nodes == world_size
-      check src.tensor_ids == dst.tensor_ids
-        == small_cache.tensor_ids == big_cache.tensor_ids
-      check is_cache_mesh_subset_of_mesh(
-        small_cache.mesh, big_cache.mesh, num_ranks_per_node
-      )
-      check is_cache_mesh_subset_of_mesh(
-        big_cache.mesh, dst.mesh, num_ranks_per_node
-      )
+      src and dst pair StorageDTensorsView and ComputeDTensorsView
+      and num_ranks_per_node * num_nodes == world_size
+      and src.tensor_ids == dst.tensor_ids
+        == first_cache.tensor_ids == second_cache.tensor_ids
+      and (read:  first_cache ⊆ second_cache ⊆ dst;
+           write: second_cache ⊆ first_cache ⊆ src)
     }]
+```
 
-# Plan of a read chain. Isomorphic to DTensorsReadChain: the branches match
+##### `CopyPlanChain`
+
+```viba
+# Plan of an RW chain. Isomorphic to DTensorsRWChain: the branches match
 # one to one, and each branch holds one CopyPlan per leg, in data-flow order.
 # Direct has one leg, OneLayerCached two, TwoLayerCached three.
 CopyPlanChain =
@@ -1461,101 +1874,200 @@ CopyPlanChain =
   | OneLayerCachedCopyPlanChain
   | TwoLayerCachedCopyPlanChain
   | MixedCopyPlanChain
+```
 
-DirectCopyPlanChain =
+##### `MixedCopyPlanChain`
+
+```viba
+MixedCopyPlanChain =
     Object
-  * $src_to_dst CopyPlan
+  * $disjoint_tensor_ids_and_copy_plan_chain_list (
+        list[DisjointTensorIdsAndCopyPlanChain]
+      * { Disjoint tensor-id segments paired with their concrete CopyPlan chains. }
+    )
+```
 
-# data-flow: src -> cache -> dst
-OneLayerCachedCopyPlanChain =
+##### `DisjointTensorIdsAndCopyPlanChain`
+
+```viba
+DisjointTensorIdsAndCopyPlanChain =
     Object
-  * $src_to_cache CopyPlan
-  * $cache_to_dst CopyPlan
+  * $tensor_ids (
+        list[str]
+      * { Disjoint subset of tensor ids covered by copy_plan_chain. }
+    )
+  * $copy_plan_chain (
+        ConcreteCopyPlanChain
+      * { Concrete CopyPlan chain handling this tensor subset. }
+    )
+```
 
-# data-flow: src -> small_cache -> big_cache -> dst
-TwoLayerCachedCopyPlanChain =
-    Object
-  * $src_to_small_cache CopyPlan
-  * $small_cache_to_big_cache CopyPlan
-  * $big_cache_to_dst CopyPlan
+##### `ConcreteCopyPlanChain`
 
-# Same nesting rule as the read chain: a Mixed plan chain holds concrete ones.
+```viba
+# Same nesting rule as the RW chain: a Mixed plan chain holds concrete ones.
 ConcreteCopyPlanChain =
     Oneof
   | DirectCopyPlanChain
   | OneLayerCachedCopyPlanChain
   | TwoLayerCachedCopyPlanChain
-
-MixedCopyPlanChain =
-    Object
-  * $disjoint_tensor_ids_and_copy_plan_chain_list list[DisjointTensorIdsAndCopyPlanChain]
-
-DisjointTensorIdsAndCopyPlanChain =
-    Object
-  * $tensor_ids list[str]
-  * $copy_plan_chain ConcreteCopyPlanChain
 ```
 
-`num_nodes` 是 cache mesh 的 `spatial` 维（节点数），`world_size` 是 `dst` 的 mesh 的参与者总数；`temporal` / `concurrency` 不加 rank，它们只是同一批 node 上的缓冲槽；`is_cache_mesh_subset_of_mesh` 见 B.2.3.3。
+##### `DirectCopyPlanChain`
+
+```viba
+DirectCopyPlanChain =
+    Object
+  * $src_to_dst (
+        CopyPlan
+      * { Copy plan from src directly to dst. }
+    )
+```
+
+##### `OneLayerCachedCopyPlanChain`
+
+```viba
+# data-flow: src -> cache -> dst
+OneLayerCachedCopyPlanChain =
+    Object
+  * $src_to_cache (
+        CopyPlan
+      * { Copy plan from src into cache. }
+    )
+  * $cache_to_dst (
+        CopyPlan
+      * { Copy plan from cache to dst. }
+    )
+```
+
+##### `TwoLayerCachedCopyPlanChain`
+
+```viba
+# data-flow: src -> first_cache -> second_cache -> dst
+TwoLayerCachedCopyPlanChain =
+    Object
+  * $src_to_first_cache (
+        CopyPlan
+      * { Copy plan from src into first_cache. }
+    )
+  * $first_cache_to_second_cache (
+        CopyPlan
+      * { Copy plan from first_cache into second_cache. }
+    )
+  * $second_cache_to_dst (
+        CopyPlan
+      * { Copy plan from second_cache to dst. }
+    )
+```
+
+`num_nodes` 是 cache mesh 的 `spatial` 维（节点数），`world_size` 是计算侧（读方向 `dst` / 写方向 `src`）mesh 的参与者总数；`temporal` / `concurrency` 不加 rank，它们只是同一批 node 上的缓冲槽；`is_cache_mesh_subset_of_mesh` 见 B.2.3.3。
 
 #### B.3.3 Meshes
 
-```bash
+##### `ArrangedMesh`
+
+```viba
 ArrangedMesh[tag_name] =
     Object
-    # Number of participants on this mesh.
-  * $size tagged[tag_name, int]
+  * $size (
+        tagged[tag_name, int]
+      * { Number of participants on this mesh. }
+    )
+```
 
+##### `LiteralMesh`
+
+```viba
 # Explicit rank list; used when a device mesh has no regular arranged form.
 # max is tagged by the dimension it bounds: world_size, tensor_count, ...
 LiteralMesh[tag_name] =
     Object
-    # Ranks covered by this mesh, in order.
-  * $ranks list[int]
-    # Exclusive upper bound for every rank in ranks.
-  * $max tagged[tag_name, int]
+  * $ranks (
+        list[int]
+      * { Ranks covered by this mesh, in order. }
+    )
+  * $max (
+        tagged[tag_name, int]
+      * { Exclusive upper bound for every rank in ranks. }
+    )
   * Assert[{
       forall x in ranks:
         check x >= 0 and x < self.max
       check len(ranks) == len(set(ranks))
   }]
-
-ReshapedMesh[T] =
-    Object
-    # Mesh before reshaping.
-  * $underlying_mesh T
-    # Shape of the mesh after reshaping; one entry per dimension.
-  * $shape list[int]
-
-PermutedMesh[T] =
-    Object
-    # Mesh before permuting dimensions.
-  * $underlying_mesh T
-    # New order of mesh dimensions.
-  * $permutation list[int]
-
-SlicedMesh[T] =
-    Object
-    # Mesh before fixing dimensions.
-  * $underlying_mesh T
-    # One entry per underlying mesh dimension; nil keeps that dimension.
-  * $slices list[(Slice | nil)]
-
-Slice =
-    Object
-    # First index selected on this mesh dimension; nil starts at zero.
-  * $start (int | nil)
-    # Index after the last selected one; nil runs to the end.
-  * $stop (int | nil)
-    # Step between selected indices; nil means one.
-  * $step (int | nil)
 ```
 
-#### B.3.4 Error 与 Result
+##### `ReshapedMesh`
+
+```viba
+ReshapedMesh[T] =
+    Object
+  * $underlying_mesh (
+        T
+      * { Mesh before reshaping. }
+    )
+  * $shape (
+        list[int]
+      * { Shape of the mesh after reshaping; one entry per dimension. }
+    )
+```
+
+##### `PermutedMesh`
+
+```viba
+PermutedMesh[T] =
+    Object
+  * $underlying_mesh (
+        T
+      * { Mesh before permuting dimensions. }
+    )
+  * $permutation (
+        list[int]
+      * { New order of mesh dimensions. }
+    )
+```
+
+##### `SlicedMesh`
+
+```viba
+SlicedMesh[T] =
+    Object
+  * $underlying_mesh (
+        T
+      * { Mesh before fixing dimensions. }
+    )
+  * $slices (
+        list[(Slice | nil)]
+      * { One entry per underlying mesh dimension; nil keeps that dimension. }
+    )
+```
+
+##### `Slice`
+
+```viba
+Slice =
+    Object
+  * $start (
+        (int | nil)
+      * { First index selected on this mesh dimension; nil starts at zero. }
+    )
+  * $stop (
+        (int | nil)
+      * { Index after the last selected one; nil runs to the end. }
+    )
+  * $step (
+        (int | nil)
+      * { Step between selected indices; nil means one. }
+    )
+```
+
+#### B.3.4 `Error` 与 `Result`
 
 `Error` 是顶层类型，`Result` 的 `Err` 分支用它，不用裸 `str`。每个分支都是一个 Object，至少带 `msg`；调用方按分支类型处理，不解析 `msg`。
 
-```bash
+##### `Error`
+
+```viba
 # Failure reported by any Result-returning API. Every branch is a named
 # Object, so the branch type is the tag; callers switch on the value type.
 Error =
@@ -1565,55 +2077,99 @@ Error =
   | NotFoundError
   | InvalidArgumentError
   | GDTensorIOError
+```
 
+##### `ConstraintViolationError`
+
+```viba
 # check_constraints rejected the data.
 ConstraintViolationError =
     Object
-    # Type name of the object whose check_constraints failed, e.g.
-    # "PhysicalLayoutTable".
-  * $type_name str
-    # Name of the constraint that failed on that object.
-  * $constraint_name str
-    # Human-readable reason.
-  * $msg str
+  * $type_name (
+        str
+      * { Type name of the object whose check_constraints failed, e.g. "PhysicalLayoutTable". }
+    )
+  * $constraint_name (
+        str
+      * { Name of the constraint that failed on that object. }
+    )
+  * $msg (
+        str
+      * { Human-readable reason. }
+    )
+```
 
+##### `CheckFailedError`
+
+```viba
 # A check_* validation failed: not disjoint, not covering, or overlapping
 # storage meshes.
 CheckFailedError =
     Object
-    # Name of the check that failed.
-  * $check_name str
-    # Human-readable reason.
-  * $msg str
+  * $check_name (
+        str
+      * { Name of the check that failed. }
+    )
+  * $msg (
+        str
+      * { Human-readable reason. }
+    )
+```
 
+##### `NotFoundError`
+
+```viba
 # A lookup by tensor id, dict key, or file path found nothing.
 NotFoundError =
     Object
-    # Field or table being looked up, e.g. "tensor_id", "tensor_entries",
-    # "file_paths".
-  * $key_name str
-    # The missing value, in its canonical form.
-  * $key str
-    # Human-readable reason.
-  * $msg str
+  * $key_name (
+        str
+      * { Field or table being looked up, e.g. "tensor_id", "tensor_entries", "file_paths". }
+    )
+  * $key (
+        str
+      * { The missing value, in its canonical form. }
+    )
+  * $msg (
+        str
+      * { Human-readable reason. }
+    )
+```
 
+##### `InvalidArgumentError`
+
+```viba
 # A caller-supplied argument does not satisfy the documented contract.
 InvalidArgumentError =
     Object
-    # Argument or precondition that failed, e.g. "tensor_ids".
-  * $argument_name str
-    # Human-readable reason.
-  * $msg str
+  * $argument_name (
+        str
+      * { Argument or precondition that failed, e.g. "tensor_ids". }
+    )
+  * $msg (
+        str
+      * { Human-readable reason. }
+    )
+```
 
+##### `GDTensorIOError`
+
+```viba
 # File or buffer I/O failed.
 GDTensorIOError =
     Object
-    # File path for file I/O; nil for in-memory buffer I/O.
-  * $file_path (str | nil)
-    # Operation that failed, e.g. "open", "read", "write", "fsync", "rename".
-  * $operation str
-    # Human-readable reason.
-  * $msg str
+  * $file_path (
+        (str | nil)
+      * { File path for file I/O; nil for in-memory buffer I/O. }
+    )
+  * $operation (
+        str
+      * { Operation that failed, e.g. "open", "read", "write", "fsync", "rename". }
+    )
+  * $msg (
+        str
+      * { Human-readable reason. }
+    )
 ```
 
 各分支的产生方：
@@ -1626,22 +2182,38 @@ GDTensorIOError =
 | `InvalidArgumentError` | `d_tensors_view_rank_plan_chain_load` 的 `Assert` 失败；session 在生命周期之外被调用（`begin_*` 之前，或 `commit` / `abort` / `finish` 之后） |
 | `GDTensorIOError` | `begin_save` / `begin_load` / `commit` / `abort` / `finish` / `init_data_accessor` 的文件操作，以及 accessor 的 buffer 读写 |
 
-```bash
+##### `Result`
+
+```viba
 # Success or failure. Branches are named types; no tags.
 Result[T] =
     Oneof
   | Ok[T]
   | Err
+```
 
+##### `Ok`
+
+```viba
 # Success; value is the payload, nil for void.
 Ok[T] =
     Object
-  * $value T
+  * $value (
+        T
+      * { Payload value, or nil for Result[void]. }
+    )
+```
 
+##### `Err`
+
+```viba
 # Failure; value is one of the Error branches.
 Err =
     Object
-  * $value Error
+  * $value (
+        Error
+      * { Concrete Error branch describing the failure. }
+    )
 ```
 
 ## 附录 C Python 实现与代码生成指南
@@ -1714,16 +2286,16 @@ sum type（viba `Oneof`）统一映射成 `types.UnionType`；分支一律是命
 DTensorsView = ComputeDTensorsView | StorageDTensorsView | CacheDTensorsView
 DTensorRange = RangeFromComputeView | RangeFromStorageView
 GenericDTensor = NaiveDTensor | ReshapedDTensor
-DTensorsReadChain = (
-    DirectDTensorsReadChain
-    | OneLayerCachedDTensorsReadChain
-    | TwoLayerCachedDTensorsReadChain
-    | MixedDTensorsReadChain
+DTensorsRWChain = (
+    DirectDTensorsRWChain
+    | OneLayerCachedDTensorsRWChain
+    | TwoLayerCachedDTensorsRWChain
+    | MixedDTensorsRWChain
 )
-ConcreteDTensorsReadChain = (
-    DirectDTensorsReadChain
-    | OneLayerCachedDTensorsReadChain
-    | TwoLayerCachedDTensorsReadChain
+ConcreteDTensorsRWChain = (
+    DirectDTensorsRWChain
+    | OneLayerCachedDTensorsRWChain
+    | TwoLayerCachedDTensorsRWChain
 )
 CopyPlanChain = (
     DirectCopyPlanChain
@@ -1913,7 +2485,7 @@ class DTensorDataAccessor[RangeT](abc.ABC):
 | namespace | Python path | full name |
 |---|---|---|
 |  | `gdtensor.get_tensor_ids` | `compute_d_tensors_view_get_tensor_ids` |
-|  | `gdtensor.get_chain_tensor_ids` | `get_tensor_ids_of_read_chain` |
+|  | `gdtensor.get_chain_tensor_ids` | `get_tensor_ids_of_rw_chain` |
 |  | `gdtensor.get_gd_tensor` | `compute_d_tensors_view_get_gd_tensor` |
 |  | `gdtensor.make_gd_tensor` | `gd_tensor_make` |
 |  | `gdtensor.get_d_tensor` | `gd_tensor_get_d_tensor` |
@@ -1923,9 +2495,10 @@ class DTensorDataAccessor[RangeT](abc.ABC):
 | `io` | `gdtensor.io.rank_load` | `d_tensors_view_rank_load` |
 | `io` | `gdtensor.io.rank_save` | `d_tensors_view_rank_save` |
 | `io` | `gdtensor.io.chain_load` | `d_tensors_view_rank_chain_load` |
-| `io` | `gdtensor.io.chain_stat_mem_overhead` | `get_stat_mem_overhead_of_chain_load` |
-| `io` | `gdtensor.io.chain_stat_outbound_traffic` | `get_stat_outbound_traffic_of_chain_load` |
-| `io` | `gdtensor.io.chain_stat_inbound_traffic` | `get_stat_inbound_traffic_of_chain_load` |
+| `io` | `gdtensor.io.chain_save` | `d_tensors_view_rank_chain_save` |
+| `io` | `gdtensor.io.chain_stat_mem_overhead` | `get_stat_mem_overhead_of_rw_chain` |
+| `io` | `gdtensor.io.chain_stat_outbound_traffic` | `get_stat_outbound_traffic_of_rw_chain` |
+| `io` | `gdtensor.io.chain_stat_inbound_traffic` | `get_stat_inbound_traffic_of_rw_chain` |
 | `builder` | `gdtensor.builder.d_tensors_view_map` | `d_tensors_view_map` |
 | `builder` | `gdtensor.builder.DTensorsView` | `DTensorsView` |
 | `builder` | `gdtensor.builder.ComputeDTensorsView` | `ComputeDTensorsView` |
@@ -1958,13 +2531,13 @@ class DTensorDataAccessor[RangeT](abc.ABC):
 | `builder` | `gdtensor.builder.StCacheOuterProductMesh` | `StCacheOuterProductMesh` |
 | `builder` | `gdtensor.builder.TemporalCacheMesh` | `TemporalCacheMesh` |
 | `builder` | `gdtensor.builder.SpatioCacheMesh` | `SpatioCacheMesh` |
-| `builder` | `gdtensor.builder.DTensorsReadChain` | `DTensorsReadChain` |
-| `builder` | `gdtensor.builder.ConcreteDTensorsReadChain` | `ConcreteDTensorsReadChain` |
-| `builder` | `gdtensor.builder.DirectDTensorsReadChain` | `DirectDTensorsReadChain` |
-| `builder` | `gdtensor.builder.OneLayerCachedDTensorsReadChain` | `OneLayerCachedDTensorsReadChain` |
-| `builder` | `gdtensor.builder.TwoLayerCachedDTensorsReadChain` | `TwoLayerCachedDTensorsReadChain` |
-| `builder` | `gdtensor.builder.MixedDTensorsReadChain` | `MixedDTensorsReadChain` |
-| `builder` | `gdtensor.builder.DisjointTensorIdsAndReadChain` | `DisjointTensorIdsAndReadChain` |
+| `builder` | `gdtensor.builder.DTensorsRWChain` | `DTensorsRWChain` |
+| `builder` | `gdtensor.builder.ConcreteDTensorsRWChain` | `ConcreteDTensorsRWChain` |
+| `builder` | `gdtensor.builder.DirectDTensorsRWChain` | `DirectDTensorsRWChain` |
+| `builder` | `gdtensor.builder.OneLayerCachedDTensorsRWChain` | `OneLayerCachedDTensorsRWChain` |
+| `builder` | `gdtensor.builder.TwoLayerCachedDTensorsRWChain` | `TwoLayerCachedDTensorsRWChain` |
+| `builder` | `gdtensor.builder.MixedDTensorsRWChain` | `MixedDTensorsRWChain` |
+| `builder` | `gdtensor.builder.DisjointTensorIdsAndRWChain` | `DisjointTensorIdsAndRWChain` |
 | `builder` | `gdtensor.builder.PhysicalLayoutTable` | `PhysicalLayoutTable` |
 | `builder` | `gdtensor.builder.DisjointStorageMeshList` | `DisjointStorageMeshList` |
 | `builder` | `gdtensor.builder.ContainerFormat` | `ContainerFormat` |
@@ -1996,7 +2569,7 @@ class DTensorDataAccessor[RangeT](abc.ABC):
 
 `Ok` / `Err` / `Shard` / `Replicate` / `Partial` 是 product，和别的数据类一样放 `gdtensor.builder`，有 BuilderMixin 和 `check_constraints`；`Replicate` / `Partial` 没有字段，构造只有 `new_replicate()` / `new_partial()`。`gdtensor.Result` 是顶层别名 `type Result[T] = Ok[T] | Err`；`gdtensor.Error` 是五个错误类的 union，放顶层方便调用方按 `Error` 做分类。
 
-`gdtensor.tag` 只剩 `tagged[...]` 标量：`tag.WorldSize`、`tag.ConstantOne`、`tag.TensorCount`、`tag.NumSteps`、`tag.NumNodes`、`tag.ConcurrencyWidth`；表里 `full name` 列写的是对应的 `tagged["...", int]` 名字。Oneof 分支没有 tag，所以 `tag` 里不再有分支类。`check_constraints` 在 `Foo` 上，不在 Mixin；`new_foo()` 也在 `gdtensor.builder`。`DTensorsView` / `DTensorsReadChain` / `ConcreteDTensorsReadChain` / `CopyPlanChain` / `ConcreteCopyPlanChain` / `GenericDTensor` / `ComputeMesh` / `StorageMesh` / `CacheMesh` / `TemporalCacheMesh` / `SpatioCacheMesh` / `ContentSlotsMesh` / `Error` / `Placement` 是 `types.UnionType`，`Result` 是 `type` 别名，都没有 BuilderMixin；`ContainerFormat` 是类型别名，也没有 BuilderMixin；`TensorComponentPos`、五个 `*Error` 和 `Ok` / `Err` / `Shard` / `Replicate` / `Partial` 是 product，按类处理。`session` / `access` 是抽象基类，不放进 builder，不套 BuilderMixin / check_constraints；它们的 Python 形态见 C.2。
+`gdtensor.tag` 只剩 `tagged[...]` 标量：`tag.WorldSize`、`tag.ConstantOne`、`tag.TensorCount`、`tag.NumSteps`、`tag.NumNodes`、`tag.ConcurrencyWidth`；表里 `full name` 列写的是对应的 `tagged["...", int]` 名字。Oneof 分支没有 tag，所以 `tag` 里不再有分支类。`check_constraints` 在 `Foo` 上，不在 Mixin；`new_foo()` 也在 `gdtensor.builder`。`DTensorsView` / `DTensorsRWChain` / `ConcreteDTensorsRWChain` / `CopyPlanChain` / `ConcreteCopyPlanChain` / `GenericDTensor` / `ComputeMesh` / `StorageMesh` / `CacheMesh` / `TemporalCacheMesh` / `SpatioCacheMesh` / `ContentSlotsMesh` / `Error` / `Placement` 是 `types.UnionType`，`Result` 是 `type` 别名，都没有 BuilderMixin；`ContainerFormat` 是类型别名，也没有 BuilderMixin；`TensorComponentPos`、五个 `*Error` 和 `Ok` / `Err` / `Shard` / `Replicate` / `Partial` 是 product，按类处理。`session` / `access` 是抽象基类，不放进 builder，不套 BuilderMixin / check_constraints；它们的 Python 形态见 C.2。
 
 ### C.4 Helper functions
 
