@@ -77,13 +77,21 @@ def owned_box(nd, side, participant):
     hit = np.argwhere(cells == participant)
     if not len(hit):
         return None
-    if len(hit) != 1 or len(naive.placements) != cells.ndim:
+    if len(hit) != 1:
+        raise invalid(
+            "mesh", "ambiguous rank or placements do not match mesh dimensions"
+        )
+    return _box_at(naive, cells.shape, hit[0])
+
+
+def _box_at(naive, shape, coords):
+    if len(naive.placements) != len(shape):
         raise invalid(
             "mesh", "ambiguous rank or placements do not match mesh dimensions"
         )
     lo = [0] * len(naive.global_tensor_meta.global_shape)
     hi = list(naive.global_tensor_meta.global_shape)
-    for placement, size, coordinate in zip(naive.placements, cells.shape, hit[0]):
+    for placement, size, coordinate in zip(naive.placements, shape, coords):
         if type(placement) is Partial:
             raise invalid("placements", "Partial cannot be saved")
         if type(placement) is Shard:
@@ -96,13 +104,15 @@ def owned_box(nd, side, participant):
 
 def owned_intervals(nd, side, participant):
     box = owned_box(nd, side, participant)
-    empty = np.empty((0, 2), dtype=np.int64)
     if box is None:
-        return empty
+        return np.empty((0, 2), dtype=np.int64)
+    return _box_intervals(naive_of(nd).global_tensor_meta.global_shape, box)
+
+
+def _box_intervals(shape, box):
     lo, hi = box
-    shape = naive_of(nd).global_tensor_meta.global_shape
     if any(left == right for left, right in zip(lo, hi)):
-        return empty
+        return np.empty((0, 2), dtype=np.int64)
     if not shape:
         return np.array([[0, 1]], dtype=np.int64)
     axis = len(shape) - 1
@@ -129,9 +139,28 @@ def iv_prefix(intervals, points):
 
 
 def nonempty_columns(nd):
+    naive = naive_of(nd)
+    cells = _mesh(naive.mesh)
+    positions = {}
+    for index, value in enumerate(cells.flat):
+        rank = int(value)
+        if rank >= 0:
+            positions.setdefault(rank, []).append(index)
     columns = {}
-    for rank in participants_of(nd, "storage"):
-        intervals = owned_intervals(nd, "storage", rank)
+    for rank, indices in sorted(positions.items()):
+        if len(indices) != 1:
+            raise invalid(
+                "mesh", "ambiguous rank or placements do not match mesh dimensions"
+            )
+        index = indices[0]
+        coords = (
+            (np.intp(index),)
+            if cells.ndim == 1
+            else np.unravel_index(index, cells.shape)
+        )
+        intervals = _box_intervals(
+            naive.global_tensor_meta.global_shape, _box_at(naive, cells.shape, coords)
+        )
         if iv_total(intervals):
             columns[rank] = intervals
     return columns
