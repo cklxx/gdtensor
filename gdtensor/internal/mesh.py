@@ -63,6 +63,7 @@ SlotOuterProductMeshBuilderMixin = make_builder_mixin(
 
 _hash = field_hash
 _MAX_DIM_SIZE = np.iinfo(np.intp).max
+_MAX_SLOT_COUNT = np.iinfo(np.int64).max
 
 
 @dataclass(eq=True)
@@ -245,6 +246,9 @@ def _storage_base_shape(mesh):
         )
     if rows < 0 or width < 0:
         raise ValueError("negative dimensions are not allowed")
+    # Every nonempty reshape and slice uses strides and indices in this range.
+    if max(rows, width) > _MAX_DIM_SIZE or rows * width > _MAX_SLOT_COUNT:
+        raise ValueError("storage mesh dimensions exceed the int64 slot index range")
     return rows, width
 
 
@@ -299,7 +303,8 @@ def _storage_geometry(mesh, slices):
     if type(mesh) is ReshapedMesh:
         return _storage_reshape_shape(mesh, inner), width, columns
     ranges = _storage_slice_ranges(mesh, inner)
-    slices.append((inner, ranges))
+    if any(axis != range(size) for size, axis in zip(inner, ranges)):
+        slices.append((inner, ranges))
     return tuple(map(len, ranges)), width, columns
 
 
@@ -346,12 +351,23 @@ def _literal_storage_grid(rows, width, columns):
 
 
 def _literal_storage_ids(flat, width, columns):
-    def slot_id(index):
-        row, col = divmod(index, width)
-        rank = columns.get(col)
-        return -1 if rank is None else row * width + rank
-
-    return np.fromiter(map(slot_id, flat.tolist()), dtype=np.int64, count=len(flat))
+    if not columns:
+        return np.full_like(flat, -1)
+    indices = np.fromiter(columns, dtype=np.int64, count=len(columns))
+    ranks = np.fromiter(columns.values(), dtype=np.int64, count=len(columns))
+    rows, cols = np.divmod(flat, width)
+    if width > 8 * max(flat.size, len(columns)):
+        # A small slice of a wide mesh must not allocate the parent width.
+        order = np.argsort(indices)
+        indices, ranks = indices[order], ranks[order]
+        hits = np.minimum(np.searchsorted(indices, cols), len(indices) - 1)
+        return np.where(indices[hits] == cols, rows * width + ranks[hits], -1)
+    # A literal rank of -1 still contributes to the slot ID on later rows.
+    present = np.zeros(width, dtype=np.bool_)
+    rank_table = np.zeros(width, dtype=np.int64)
+    present[indices] = True
+    rank_table[indices] = ranks
+    return np.where(present[cols], rows * width + rank_table[cols], -1)
 
 
 def is_single_tensor_storage_mesh(mesh) -> bool:

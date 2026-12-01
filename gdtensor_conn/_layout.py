@@ -50,6 +50,16 @@ class PayloadIndex:
 
 
 def _file_paths_by_list(layout):
+    checked_labels = set()
+    for group in layout.tensor_entries.values():
+        if group is None:
+            continue
+        labels = group.tensor_ids
+        if id(labels) in checked_labels:
+            continue
+        if any(not isinstance(label, str) or not label for label in labels):
+            raise invalid("tensor_ids", "labels must be non-empty strings")
+        checked_labels.add(id(labels))
     paths = {}
     for pos, path in layout.file_paths.items():
         paths.setdefault(layout.tensor_entries.get(pos), (path, None))

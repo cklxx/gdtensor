@@ -61,12 +61,12 @@ class MetadataSnapshot:
             self._dicts.append((obj, values))
             return values
         if isinstance(obj, Box) and cls.__module__ == "gdtensor.tag":
-            self._tags.append((obj, obj.value))
+            self._tags.append((obj, cls, obj.value))
             return (obj.value,)
         if cls.__module__.startswith("gdtensor.internal.") and is_dataclass(cls):
             getter = _field_values(cls)
             values = getter(obj)
-            self._products.append((obj, getter, values))
+            self._products.append((obj, cls, getter, values))
             return values
         raise _UntrackedMetadata
 
@@ -95,6 +95,11 @@ class MetadataSnapshot:
                 and all(map(is_, chain.from_iterable(obj.items()), old))
                 for obj, old in self._dicts
             )
-            and all(all(map(is_, get(obj), old)) for obj, get, old in self._products)
-            and all(obj.value is old for obj, old in self._tags)
+            and all(
+                type(obj) is cls and all(map(is_, get(obj), old))
+                for obj, cls, get, old in self._products
+            )
+            and all(
+                type(obj) is cls and obj.value is old for obj, cls, old in self._tags
+            )
         )

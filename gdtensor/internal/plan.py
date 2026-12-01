@@ -70,8 +70,8 @@ _INDEX_LOCK = threading.RLock()
 def payload_index_of(view) -> PayloadIndex:
     """Reuse the index while the table and layout metadata are unchanged."""
     key = id(view)
-    table, layout = view.d_tensor_table, view.physical_layout
     with _INDEX_LOCK:
+        table, layout = view.d_tensor_table, view.physical_layout
         hit = _INDEX_CACHE.get(key)
         if hit is not None and hit[0]() is view and hit[1].matches(table, layout):
             return hit[2]

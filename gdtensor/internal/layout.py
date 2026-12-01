@@ -80,6 +80,11 @@ class DisjointStorageMeshList(DisjointStorageMeshListBuilderMixin):
         return _cc(self)
 
 
+def _validate_label_values(labels):
+    if any(not isinstance(label, str) or not label for label in labels):
+        raise invalid("tensor_ids", "labels must be non-empty strings")
+
+
 def _labeled_mesh_cells(lst):
     by_mesh, rows = [], set()
     for mesh in lst.disjoint_storage_mesh_list:
@@ -93,8 +98,7 @@ def _labeled_mesh_cells(lst):
     for t in rows:
         if t >= len(lst.tensor_ids):
             raise invalid("tensor_ids", f"row {t} has no label")
-    if any(not isinstance(t, str) or not t for t in lst.tensor_ids):
-        raise invalid("tensor_ids", "labels must be non-empty strings")
+    _validate_label_values(lst.tensor_ids)
     if len(set(lst.tensor_ids)) != len(lst.tensor_ids):
         raise invalid("tensor_ids", "labels must be unique")
     return by_mesh
@@ -230,6 +234,7 @@ def grouped_lists(layout: PhysicalLayoutTable) -> List[_ListGroup]:
     for pos, lst in layout.tensor_entries.items():
         group = by_identity.get(id(lst))
         if group is None:
+            _validate_label_values(lst.tensor_ids)
             group = by_value.setdefault(lst, (lst, []))
             by_identity[id(lst)] = group
         group[1].append(pos)
@@ -269,9 +274,12 @@ def grouped_file_paths(layout: PhysicalLayoutTable):
     for pos, path in layout.file_paths.items():
         lst = layout.tensor_entries.get(pos)
         key = id(lst)
-        if key not in seen:
-            paths.setdefault(lst, (pos, path))
-            seen.add(key)
+        if key in seen:
+            continue
+        if lst is not None:
+            _validate_label_values(lst.tensor_ids)
+        paths.setdefault(lst, (pos, path))
+        seen.add(key)
     return paths
 
 
@@ -304,6 +312,7 @@ def build_payload_index(
         if labels_id in checked_labels:
             continue
         checked_labels.add(labels_id)
+        _validate_label_values(lst.tensor_ids)
         if list(lst.tensor_ids) != table_ids:
             raise invalid("tensor_ids", "labels order != DTensorTable header order")
     lists = unique_lists(layout, table)
