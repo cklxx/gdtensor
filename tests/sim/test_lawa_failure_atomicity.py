@@ -18,8 +18,8 @@ already-published peer payloads rather than deleting them; checkpoint-level
 atomicity is provided by the marker gate, not by rolling peer shards back.
 """
 
-import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 
@@ -27,6 +27,7 @@ import gdtensor.builder as gb
 import gdtensor.io as gio
 from gdtensor_conn.coord import ThreadCoordinator
 from gdtensor_conn.formats import COMMIT_MARKER_NAME, make_storage_view
+from gdtensor_conn.iobackend import FileIO
 from gdtensor_conn.models import ParallelConfig, layout_builder, storage_table
 from tests.support.checkpoint import file_bytes
 from tests.support.oracle import ArrayFabric
@@ -84,16 +85,17 @@ def test_lawa_mean_save_failure_is_atomic(tmp_path, monkeypatch):
     mean_root = tmp_path / "mean"
     world = int(np.prod(SRC))
 
-    real_fsync = os.fsync
+    real_sync = FileIO.sync
     staging = mean_root / "__0_0.safetensors.tmp"
     marker = mean_root / COMMIT_MARKER_NAME
 
-    def fail_mean_fsync(fd):
-        if staging.exists() and os.fstat(fd).st_ino == staging.stat().st_ino:
+    def fail_mean_sync(io, path):
+        if Path(path) == staging:
             raise OSError("injected mean publication failure")
-        return real_fsync(fd)
+        return real_sync(io, path)
 
-    monkeypatch.setattr(os, "fsync", fail_mean_fsync)
+    # Staging creation and writer close also fsync; inject at publication.
+    monkeypatch.setattr(FileIO, "sync", fail_mean_sync)
     source = ArrayFabric(ct, points, mean_values)
     view = _storage(mean_root, ct, True)
     with ThreadPoolExecutor(max_workers=world) as pool:

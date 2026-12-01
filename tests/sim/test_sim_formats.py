@@ -12,6 +12,7 @@ import gdtensor.builder as gb
 import gdtensor.io as gio
 from gdtensor_conn.coord import ThreadCoordinator
 from gdtensor_conn.formats import make_storage_view
+from gdtensor_conn.iobackend import FileIO
 from gdtensor_conn.models import ParallelConfig, layout_builder, storage_table
 from tests.support.oracle import ArrayFabric
 from tests.support.schemas import SRC, run_ranks, tensor_schema
@@ -134,20 +135,41 @@ def test_format_distcp_save_returns_after_metadata_is_published(tmp_path, monkey
     run_ranks(int(np.prod(SRC)), save)
 
 
-@pytest.mark.parametrize("fmt", ["safetensors", "distcp"])
-def test_format_save_publish_failure_reaches_all_ranks(tmp_path, monkeypatch, fmt):
-    _require_real_dcp(fmt)
+def _fail_safetensors_publish_sync(monkeypatch, root):
+    sync = FileIO.sync
+    target = str(root / "__0_0.safetensors.tmp")
+
+    def fail_safetensors_sync(io, path):
+        if path == target:
+            raise OSError("injected publication failure")
+        return sync(io, path)
+
+    monkeypatch.setattr(FileIO, "sync", fail_safetensors_sync)
+
+
+def _fail_distcp_publish_sync(monkeypatch, root):
     import os
 
     fsync = os.fsync
-    target = tmp_path / ("__0_0." + fmt + (".tmp" if fmt == "safetensors" else ""))
+    target = root / "__0_0.distcp"
 
-    def fail_one_file(fd):
+    def fail_distcp_sync(fd):
         if target.exists() and os.fstat(fd).st_ino == target.stat().st_ino:
             raise OSError("injected publication failure")
         return fsync(fd)
 
-    monkeypatch.setattr(os, "fsync", fail_one_file)
+    monkeypatch.setattr(os, "fsync", fail_distcp_sync)
+
+
+@pytest.mark.parametrize("fmt", ["safetensors", "distcp"])
+def test_format_save_publish_failure_reaches_all_ranks(tmp_path, monkeypatch, fmt):
+    _require_real_dcp(fmt)
+    inject_failure = (
+        _fail_safetensors_publish_sync
+        if fmt == "safetensors"
+        else _fail_distcp_publish_sync
+    )
+    inject_failure(monkeypatch, tmp_path)
     ct, points, values = tensor_schema(SRC)
     source = ArrayFabric(ct, points, values)
     sv = _storage(tmp_path, ct, SRC, "per_rank", "mirror", fmt, save=True)

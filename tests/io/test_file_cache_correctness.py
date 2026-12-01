@@ -161,8 +161,11 @@ def test_source_change_during_load_returns_error(tmp_path, monkeypatch, depth):
 
     def changing(global_range, read_to_buffer):
         result = original(global_range, read_to_buffer)
+        stamp = os.stat(src.path)
         with open(src.path, "r+b") as file:
             file.write(b"new!")
+        # A same-size write can share its original filesystem timestamp.
+        os.utime(src.path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
         return result
 
     monkeypatch.setattr(src, "read_to_buffer", changing)
