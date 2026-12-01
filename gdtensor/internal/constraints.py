@@ -190,7 +190,7 @@ def _meta(o):
 
 
 def _layout(o):
-    from .layout import grouped_lists, list_cells
+    from .layout import disjoint_cells, grouped_lists
 
     if o.container_format not in ("safetensors", "distcp"):
         return _err(
@@ -198,56 +198,43 @@ def _layout(o):
             "container_format_unique",
             f"unknown container_format {o.container_format!r}",
         )
-    # Group physical lists by equality: entries pointing at value-equal lists
-    # (deepcopy) are the same physical file (approved delta), never by object id.
-    # Each distinct list object is hashed once per call (see grouped_lists).
-    lists = [lst for lst, _positions in grouped_lists(o)]
-    # Pass 1: labels + geometric cells + file disjointness (first-error wins).
-    seen_cells = set()
-    for lst in lists:
-        labels_error = _list_row_labels(lst)
+    # Pass 1: labels and disjointness precede any file-key checks.
+    seen_cells, leaders = set(), []
+    for lst, positions in grouped_lists(o):
+        labels_error, by_mesh = _list_row_labels(lst)
         if labels_error is not None:
             return labels_error
         try:
-            cells = set(list_cells(lst))
+            cells = disjoint_cells(by_mesh)
         except Exception as exc:  # noqa: BLE001
             return _err(o, "meshes_disjoint", str(exc))
         if seen_cells & cells:
             return _err(o, "meshes_disjoint", "a slot is covered by two files")
-        seen_cells |= cells
-    # Pass 2: file_paths keys vs the true geometric leader of each list.
-    return _check_file_path_keys(o, lists)
+        seen_cells.update(cells)
+        leaders.append((lst, positions, min(cells, default=None)))
+    return _check_file_path_keys(o, leaders)
 
 
-def _geometric_leader(o, lst):
-    """True leader = smallest actual (row, column) cell of the list's meshes.
-
-    Reuses leader_tensor_component_pos_of(lst) (single-argument, real geometry);
-    it raises Fail only on label/geometry problems, never recurses into any
-    check_constraints. Fail is mapped to a ConstraintViolationError here.
-    """
-    from .layout import leader_tensor_component_pos_of
+def _geometric_leader(o, lst, cell):
+    from .layout import leader_from_cell
 
     try:
-        return leader_tensor_component_pos_of(lst), None
+        return leader_from_cell(lst, cell), None
     except Fail as exc:
         return None, _err(o, "list_labels_match_geometry", str(exc.error.msg))
 
 
-def _check_file_path_keys(o, lists):
+def _check_file_path_keys(o, leaders):
     for pos in o.file_paths:
         if pos not in o.tensor_entries:
             msg = f"file_paths key {pos.tensor_id},{pos.rank} is not a tensor entry"
             return _err(o, "file_paths_keys_are_leaders", msg)
-    for lst in lists:
-        labels_error = _list_row_labels(lst)
-        if labels_error is not None:
-            return labels_error
-        leader, err = _geometric_leader(o, lst)
+    for lst, positions, cell in leaders:
+        leader, err = _geometric_leader(o, lst, cell)
         if err is not None:
             return err
         assert leader is not None
-        keys = [pos for pos in o.file_paths if o.tensor_entries.get(pos) == lst]
+        keys = [pos for pos in positions if pos in o.file_paths]
         if not keys:
             return _err(o, "list_has_file_path", "a physical list has no file path")
         if len(keys) > 1:
@@ -256,10 +243,6 @@ def _check_file_path_keys(o, lists):
                 "file_paths_keys_are_leaders",
                 "a physical list has more than one file path key",
             )
-        # The true geometric leader cell must itself carry an entry pointing at
-        # this list; a layout whose leader cell is missing an entry (only a
-        # non-leader row is registered) is rejected, never papered over by
-        # taking the minimum registered member.
         if o.tensor_entries.get(leader) != lst:
             return _err(
                 o,
@@ -267,11 +250,12 @@ def _check_file_path_keys(o, lists):
                 f"true leader cell {leader.tensor_id},{leader.rank} "
                 f"has no tensor entry for this physical list",
             )
-        if keys[0] != leader:
+        key = keys[0]
+        if key != leader:
             return _err(
                 o,
                 "file_paths_keys_are_leaders",
-                f"file_paths key {keys[0].tensor_id},{keys[0].rank} "
+                f"file_paths key {key.tensor_id},{key.rank} "
                 f"is not the geometric leader {leader.tensor_id},{leader.rank}",
             )
     return None
@@ -283,9 +267,11 @@ def _list(o):
     if not o.disjoint_storage_mesh_list:
         return _err(o, "list_non_empty", "disjoint_storage_mesh_list is empty")
     try:
-        labels_error = _list_row_labels(o)
-        cells = [storage_mesh_cells(m) for m in o.disjoint_storage_mesh_list]
-    except Exception as exc:
+        labels_error, cells = _list_row_labels(o)
+        if labels_error is not None:
+            # Geometry failures have priority over label errors for this type.
+            list(map(storage_mesh_cells, o.disjoint_storage_mesh_list[len(cells) :]))
+    except Exception as exc:  # noqa: BLE001
         return _err(o, "meshes_disjoint", str(exc))
     if labels_error is not None:
         return labels_error
@@ -293,7 +279,7 @@ def _list(o):
     for c in cells:
         if seen & c:
             return _err(o, "meshes_disjoint", "meshes overlap inside one list")
-        seen |= c
+        seen.update(c)
     return None
 
 
@@ -305,10 +291,10 @@ def _list_row_labels(value):
     if any(not isinstance(x, str) or not x for x in labels):
         return _err(
             value, "labels_non_empty_strings", "labels must be non-empty strings"
-        )
+        ), []
     if len(set(labels)) != len(labels):
-        return _err(value, "labels_unique", "labels must be unique")
-    covered = set()
+        return _err(value, "labels_unique", "labels must be unique"), []
+    covered, by_mesh = set(), []
     for mesh in value.disjoint_storage_mesh_list:
         tensor_count = storage_mesh_base(mesh).tensor_slots.size
         if type(tensor_count) is not TensorCount:
@@ -316,13 +302,14 @@ def _list_row_labels(value):
                 value,
                 "tensor_slots_tagged",
                 "mesh tensor slots must be tagged TensorCount",
-            )
-        for t, _ in storage_mesh_cells(mesh):
-            covered.add(t)
-    missing = [t for t in sorted(covered) if t >= len(labels)]
-    if missing:
-        return _err(value, "labels_cover_rows", f"row {missing[0]} has no label")
-    return None
+            ), by_mesh
+        cells = storage_mesh_cells(mesh)
+        by_mesh.append(cells)
+        covered.update(t for t, _ in cells)
+    missing = min((t for t in covered if t >= len(labels)), default=None)
+    if missing is not None:
+        return _err(value, "labels_cover_rows", f"row {missing} has no label"), by_mesh
+    return None, by_mesh
 
 
 def _arranged(o):

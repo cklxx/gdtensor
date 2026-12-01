@@ -455,6 +455,9 @@ def build_layout(
             groups.setdefault(file_of_cell(t, rank, nd), []).append((t, rank))
     tensor_entries: Dict[TensorComponentPos, DisjointStorageMeshList] = {}
     file_paths: Dict[TensorComponentPos, str] = {}
+    labels_valid = all(isinstance(tid, str) and tid for tid in ids) and len(
+        set(ids)
+    ) == len(ids)
     for path in sorted(groups):
         cells = groups[path]
         # tensor_ids is the FULL DTensorTable row order (N labels), indexed by
@@ -462,9 +465,10 @@ def build_layout(
         lst = DisjointStorageMeshList(
             _cells_to_meshes(cells, len(ids), world_size), ids
         )
-        leader = leader_tensor_component_pos_of(lst)  # canonical leader rank, tid=""
-        t0 = min(t for t, _ in cells)  # leader row in table order
-        file_paths[TensorComponentPos(ids[t0], leader.rank)] = path
+        if not labels_valid:
+            leader_tensor_component_pos_of(lst)  # Preserve invalid label diagnostics.
+        t0, w0 = min(cells)
+        file_paths[TensorComponentPos(ids[t0], w0)] = path
         for t, w in cells:
             tensor_entries[TensorComponentPos(ids[t], w)] = lst
     return PhysicalLayoutTable(container_format, tensor_entries, file_paths)

@@ -435,6 +435,38 @@ def owned_intervals(nd: NamedDTensor, side: str, participant: int) -> np.ndarray
     return box_to_intervals(naive_of(nd).global_tensor_meta.global_shape, *box)
 
 
+def storage_columns(nd):
+    """Nonempty storage ownership and whether different slots can overlap."""
+    naive = naive_of(nd)
+    cells = resolve_mesh(nd, "storage")
+    positions = {}
+    for index, value in enumerate(cells.flat):
+        rank = int(value)
+        if rank >= 0:
+            positions.setdefault(rank, []).append(index)
+    out = {}
+    for rank, indices in sorted(positions.items()):
+        if len(indices) != 1:
+            raise invalid(
+                "mesh", f"participant {rank} appears {len(indices)} times in mesh"
+            )
+        index = indices[0]
+        coords = (
+            (index,)
+            if cells.ndim == 1
+            else tuple(map(int, np.unravel_index(index, cells.shape)))
+        )
+        iv = box_to_intervals(
+            naive.global_tensor_meta.global_shape, *box_of(naive, cells.shape, coords)
+        )
+        if iv_total(iv) > 0:
+            out[rank] = iv
+    disjoint = len(out) <= 1 or all(
+        size == 1 or type(p) is Shard for p, size in zip(naive.placements, cells.shape)
+    )
+    return out, disjoint
+
+
 def is_designated_writer(nd: NamedDTensor, rank: int, tensor_order: int) -> bool:
     """Dedup rule for replicated compute dims: one coordinate per replicate dim
     writes, rotated by tensor order to balance writes across replicas."""

@@ -246,7 +246,7 @@ MUTATIONS = [
     ),
     (
         "gdtensor/internal/plan.py",
-        "hit[1] == signature",
+        "hit[1].matches(table, layout)",
         "True",
         "tests/io/test_file_cache_correctness.py::test_public_plan_refreshes_inplace_layout",
         "notorch",

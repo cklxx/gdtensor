@@ -18,12 +18,10 @@ import numpy as np
 from .builder_mixin import field_hash, make_builder_mixin
 from .dtensor import (
     DTensorTable,
-    NamedDTensor,
     global_tensor_meta_of,
     iv_total,
     order_of,
-    owned_intervals,
-    participants_of,
+    storage_columns,
 )
 from .mesh import is_multi_tensors_storage_mesh, storage_mesh_cells
 from .result import catch, invalid, not_found
@@ -82,15 +80,16 @@ class DisjointStorageMeshList(DisjointStorageMeshListBuilderMixin):
         return _cc(self)
 
 
-def _check_tensor_ids(lst: DisjointStorageMeshList) -> None:
-    rows: set = set()
-    for m in lst.disjoint_storage_mesh_list:
-        if not is_multi_tensors_storage_mesh(m):
+def _labeled_mesh_cells(lst):
+    by_mesh, rows = [], set()
+    for mesh in lst.disjoint_storage_mesh_list:
+        if not is_multi_tensors_storage_mesh(mesh):
             raise invalid(
                 "disjoint_storage_mesh_list", "list holds MultiTensorsStorageMesh only"
             )
-        for t, _ in storage_mesh_cells(m):
-            rows.add(t)
+        cells = storage_mesh_cells(mesh)
+        by_mesh.append(cells)
+        rows.update(t for t, _ in cells)
     for t in rows:
         if t >= len(lst.tensor_ids):
             raise invalid("tensor_ids", f"row {t} has no label")
@@ -98,47 +97,45 @@ def _check_tensor_ids(lst: DisjointStorageMeshList) -> None:
         raise invalid("tensor_ids", "labels must be non-empty strings")
     if len(set(lst.tensor_ids)) != len(lst.tensor_ids):
         raise invalid("tensor_ids", "labels must be unique")
+    return by_mesh
+
+
+def disjoint_cells(by_mesh):
+    out: set = set()
+    for cells in by_mesh:
+        if out & cells:
+            raise invalid(
+                "disjoint_storage_mesh_list", "meshes inside one list overlap"
+            )
+        out.update(cells)
+    return out
 
 
 def list_cells(lst: DisjointStorageMeshList) -> List[Tuple[int, int]]:
     """Sorted (row, column) cells of a list; meshes must be multi-tensor and disjoint."""
-    _check_tensor_ids(lst)
-    out: set = set()
-    for m in lst.disjoint_storage_mesh_list:
-        if not is_multi_tensors_storage_mesh(m):
-            raise invalid(
-                "disjoint_storage_mesh_list", "list holds MultiTensorsStorageMesh only"
-            )
-        c = storage_mesh_cells(m)
-        if out & c:
-            raise invalid(
-                "disjoint_storage_mesh_list", "meshes inside one list overlap"
-            )
-        out |= c
-    return sorted(out)
+    return sorted(disjoint_cells(_labeled_mesh_cells(lst)))
+
+
+def leader_from_cell(lst: DisjointStorageMeshList, cell) -> TensorComponentPos:
+    if cell is None:
+        raise invalid(
+            "disjoint_storage_meshes", "empty DisjointStorageMeshList has no leader"
+        )
+    t, w = cell
+    if t >= len(lst.tensor_ids):
+        raise invalid(
+            "tensor_ids",
+            f"row {t} has no tensor_ids label (got {len(lst.tensor_ids)})",
+        )
+    return TensorComponentPos(lst.tensor_ids[t], w)
 
 
 def leader_tensor_component_pos_of(
     disjoint_storage_meshes: DisjointStorageMeshList,
 ) -> TensorComponentPos:
-    """Canonical key: the smallest (row, column) cell, row -> real tensor id.
-
-    ``tensor_ids[row]`` labels each row in DTensorTable header order (design
-    delta approved by owner). This helper is self-contained: no extra table or
-    registry argument.
-    """
-    cells = list_cells(disjoint_storage_meshes)
-    if not cells:
-        raise invalid(
-            "disjoint_storage_meshes", "empty DisjointStorageMeshList has no leader"
-        )
-    _t, w = cells[0]
-    if _t >= len(disjoint_storage_meshes.tensor_ids):
-        raise invalid(
-            "tensor_ids",
-            f"row {_t} has no tensor_ids label (got {len(disjoint_storage_meshes.tensor_ids)})",
-        )
-    return TensorComponentPos(disjoint_storage_meshes.tensor_ids[_t], w)
+    """Canonical key: the smallest (row, column) cell in table order."""
+    cells = disjoint_cells(_labeled_mesh_cells(disjoint_storage_meshes))
+    return leader_from_cell(disjoint_storage_meshes, min(cells, default=None))
 
 
 @dataclass(eq=True)
@@ -161,9 +158,8 @@ def file_path_of(
 ) -> str:
     """tensor_entries[pos] -> list -> that list's unique file path.
 
-    Resolving by list identity (design B.2.2.2): tensor_entries[pos] gives the
-    list, and the list's single file_paths key is whichever entry points at the
-    same list object. A missing key at either step returns Err(NotFoundError).
+    A standalone lookup reads the current layout and honors the first
+    value-equal file key even before the layout has been validated.
     """
     lst = physical_layout.tensor_entries.get(pos)
     if lst is None:
@@ -171,7 +167,8 @@ def file_path_of(
             "tensor_entries", pos_key(pos), f"{pos_key(pos)} has no physical file"
         )
     for key, path in physical_layout.file_paths.items():
-        if physical_layout.tensor_entries.get(key) == lst:
+        entry = physical_layout.tensor_entries.get(key)
+        if entry is lst or entry == lst:
             return path
     raise not_found("file_paths", pos_key(pos), f"{pos_key(pos)} list has no file path")
 
@@ -209,15 +206,7 @@ class PayloadIndex:
 
     files: Dict[str, FilePayload]
     slots: Dict[TensorComponentPos, Tuple[str, SlotPayload]]
-
-
-def nonempty_columns(nd: NamedDTensor) -> Dict[int, np.ndarray]:
-    out = {}
-    for w in participants_of(nd, "storage"):
-        iv = owned_intervals(nd, "storage", w)
-        if iv_total(iv) > 0:
-            out[w] = iv
-    return out
+    disjoint_tensors: set[str] = field(default_factory=set)
 
 
 _ListGroup = Tuple[DisjointStorageMeshList, List[TensorComponentPos]]
@@ -274,15 +263,23 @@ def _nonempty_cells(lst, columns):
             yield tensor, rank, intervals
 
 
-def _path_for_list(layout: PhysicalLayoutTable, lst) -> str:
-    for key, path in layout.file_paths.items():
-        if layout.tensor_entries.get(key) == lst:
-            return path
-    raise not_found(
-        "file_paths",
-        "leader",
-        "physical list has no file path",
-    )
+def grouped_file_paths(layout: PhysicalLayoutTable):
+    """Index the first file key for each value-equal physical list."""
+    paths, seen = {}, set()
+    for pos, path in layout.file_paths.items():
+        lst = layout.tensor_entries.get(pos)
+        key = id(lst)
+        if key not in seen:
+            paths.setdefault(lst, (pos, path))
+            seen.add(key)
+    return paths
+
+
+def _path_record(paths, lst):
+    record = paths.get(lst)
+    if record is not None:
+        return record
+    raise not_found("file_paths", "leader", "physical list has no file path")
 
 
 def build_payload_index(
@@ -290,23 +287,32 @@ def build_payload_index(
 ) -> PayloadIndex:
     files: Dict[str, FilePayload] = {}
     slots: Dict[TensorComponentPos, Tuple[str, SlotPayload]] = {}
-    cols_by_row = [nonempty_columns(nd) for nd in table.named_d_tensors]
+    geometry = [storage_columns(nd) for nd in table.named_d_tensors]
+    cols_by_row = [columns for columns, _ in geometry]
+    disjoint_tensors = {
+        nd.global_tensor_id
+        for nd, (_, disjoint) in zip(table.named_d_tensors, geometry)
+        if disjoint
+    }
     table_ids = [n.global_tensor_id for n in table.named_d_tensors]
+    if len(set(table_ids)) != len(table_ids):
+        # Repeated names can mix storage geometry from different rows.
+        disjoint_tensors.clear()
+    checked_labels = set()
     for lst in layout.tensor_entries.values():
+        labels_id = id(lst.tensor_ids)
+        if labels_id in checked_labels:
+            continue
+        checked_labels.add(labels_id)
         if list(lst.tensor_ids) != table_ids:
             raise invalid("tensor_ids", "labels order != DTensorTable header order")
     lists = unique_lists(layout, table)
-    for leader, lst in sorted(
-        lists.items(), key=lambda kv: _path_for_list(layout, kv[1])
-    ):
-        path = _path_for_list(layout, lst)
-        # The business must key file_paths by the real header-order leader;
-        # any other component pos of the same list is rejected (B.2.2.2).
-        fp_key = next(
-            pos
-            for pos, p in layout.file_paths.items()
-            if p == path and layout.tensor_entries.get(pos) == lst
-        )
+    paths = grouped_file_paths(layout)
+    records = [
+        (leader, lst, *_path_record(paths, lst)) for leader, lst in lists.items()
+    ]
+    entry_matches = {}
+    for leader, lst, fp_key, path in sorted(records, key=lambda record: record[3]):
         if fp_key != leader:
             raise invalid(
                 "file_paths",
@@ -317,7 +323,7 @@ def build_payload_index(
         for t, w, iv in _nonempty_cells(lst, cols_by_row):
             nd = table.named_d_tensors[t]
             pos = TensorComponentPos(nd.global_tensor_id, w)
-            _check_slot_entry(layout, pos, lst, slots)
+            _check_slot_entry(layout, pos, lst, slots, entry_matches)
             sp = SlotPayload(pos, t, iv, global_tensor_meta_of(nd).itemsize, off)
             off += sp.nbytes
             fp.slots.append(sp)
@@ -325,11 +331,12 @@ def build_payload_index(
         if path in files:
             raise invalid("file_paths", f"two lists map to one path {path}")
         files[path] = fp
-    return PayloadIndex(files, slots)
+    return PayloadIndex(files, slots, disjoint_tensors)
 
 
-def _check_slot_entry(layout, pos, meshes, slots):
-    if layout.tensor_entries.get(pos) != meshes:
+def _check_slot_entry(layout, pos, meshes, slots, entry_matches):
+    entry = layout.tensor_entries.get(pos)
+    if not _entry_matches(entry, meshes, entry_matches):
         raise invalid(
             "tensor_entries", f"nonempty slot {pos_key(pos)} has no matching entry"
         )
@@ -337,3 +344,12 @@ def _check_slot_entry(layout, pos, meshes, slots):
         raise invalid(
             "tensor_entries", f"nonempty slot {pos_key(pos)} is covered twice"
         )
+
+
+def _entry_matches(entry, meshes, entry_matches):
+    if entry is meshes:
+        return True
+    key = (id(entry), id(meshes))
+    if key not in entry_matches:
+        entry_matches[key] = entry == meshes
+    return entry_matches[key]

@@ -60,25 +60,34 @@ COMMIT_MARKER_NAME = ".gdtensor_committed"
 # ------------------------------------------------------------------ headers
 
 
+def _whole_tensors(table: DTensorTable, slots: List[SlotPayload]) -> Dict[int, bool]:
+    by_t: Dict[int, List[SlotPayload]] = {}
+    for slot in slots:
+        by_t.setdefault(slot.tensor_order, []).append(slot)
+    out = {}
+    for t, group in by_t.items():
+        numel = numel_of(global_tensor_meta_of(table.named_d_tensors[t]))
+        iv = (
+            group[0].intervals
+            if len(group) == 1
+            else np.concatenate([slot.intervals for slot in group])
+        )
+        out[t] = (
+            iv[0, 0] == 0
+            and iv[-1, 1] == numel
+            and bool(np.all(iv[1:, 0] == iv[:-1, 1]))
+        )
+    return out
+
+
 def _whole_tensor_files(
     table: DTensorTable, index: PayloadIndex
 ) -> Dict[Tuple[str, int], bool]:
-    """(path, tensor_order) -> True if the file's slots form the full tensor."""
-    out = {}
-    for path, fp in index.files.items():
-        by_t: Dict[int, List[SlotPayload]] = {}
-        for s in fp.slots:
-            by_t.setdefault(s.tensor_order, []).append(s)
-        for t, slots in by_t.items():
-            numel = numel_of(global_tensor_meta_of(table.named_d_tensors[t]))
-            iv = np.concatenate([s.intervals for s in slots])
-            ok = (
-                iv[0, 0] == 0
-                and iv[-1, 1] == numel
-                and bool(np.all(iv[1:, 0] == iv[:-1, 1]))
-            )
-            out[(path, t)] = ok
-    return out
+    return {
+        (path, t): whole
+        for path, fp in index.files.items()
+        for t, whole in _whole_tensors(table, fp.slots).items()
+    }
 
 
 def _storage_box(nd, rank):
@@ -90,15 +99,15 @@ def _storage_box(nd, rank):
 
 def safetensors_header(table: DTensorTable, index: PayloadIndex, path: str) -> bytes:
     fp = index.files[path]
-    whole = _whole_tensor_files(table, index)
+    whole = _whole_tensors(table, fp.slots)
     header: Dict[str, dict] = {"__metadata__": {"format": "pt", "writer": "gdtensor"}}
     emitted = set()
     for s in fp.slots:
         nd = table.named_d_tensors[s.tensor_order]
         meta = global_tensor_meta_of(nd)
-        if whole[(path, s.tensor_order)] and s.tensor_order in emitted:
+        if whole[s.tensor_order] and s.tensor_order in emitted:
             continue
-        if whole[(path, s.tensor_order)]:
+        if whole[s.tensor_order]:
             emitted.add(s.tensor_order)
             begin = s.contiguous_payload_offset
             header[nd.global_tensor_id] = {
