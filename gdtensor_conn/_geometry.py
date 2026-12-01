@@ -33,12 +33,27 @@ def named_of(table, tensor_id):
     return next(nd for nd in table.named_d_tensors if nd.global_tensor_id == tensor_id)
 
 
+def _normalized_shape(values):
+    shape = tuple(map(int, values))
+    if any(dim < 0 for dim in shape):
+        raise invalid("global_shape", f"negative dimension in shape {shape}")
+    return shape
+
+
+def tensor_shape(meta):
+    return _normalized_shape(meta.global_shape)
+
+
 def numel_of(meta):
-    return prod(meta.global_shape)
+    return prod(tensor_shape(meta))
+
+
+def itemsize_of(meta) -> int:
+    return int(meta.itemsize)
 
 
 def nbytes_of(meta):
-    return numel_of(meta) * meta.itemsize
+    return numel_of(meta) * itemsize_of(meta)
 
 
 def _mesh(mesh):
@@ -75,6 +90,7 @@ def participants_of(nd, side):
 
 def owned_box(nd, side, participant):
     naive = naive_of(nd)
+    shape = tensor_shape(naive.global_tensor_meta)
     cells = _mesh(naive.mesh)
     hit = np.argwhere(cells == participant)
     if not len(hit):
@@ -83,22 +99,22 @@ def owned_box(nd, side, participant):
         raise invalid(
             "mesh", "ambiguous rank or placements do not match mesh dimensions"
         )
-    return _box_at(naive, cells.shape, hit[0])
+    return _box_at(naive, shape, cells.shape, hit[0])
 
 
-def _box_at(naive, shape, coords):
-    if len(naive.placements) != len(shape):
+def _box_at(naive, shape, mesh_shape, coords):
+    if len(naive.placements) != len(mesh_shape):
         raise invalid(
             "mesh", "ambiguous rank or placements do not match mesh dimensions"
         )
-    lo = [0] * len(naive.global_tensor_meta.global_shape)
-    hi = list(naive.global_tensor_meta.global_shape)
-    for placement, size, coordinate in zip(naive.placements, shape, coords):
+    lo = [0] * len(shape)
+    hi = list(shape)
+    for placement, size, coordinate in zip(naive.placements, mesh_shape, coords):
         if type(placement) is Partial:
             raise invalid("placements", "Partial cannot be saved")
         if type(placement) is Shard:
             axis = placement.axis
-            chunk = -(-(hi[axis] - lo[axis]) // size)
+            chunk = -(-(hi[axis] - lo[axis]) // int(size))
             start = min(hi[axis], lo[axis] + int(coordinate) * chunk)
             lo[axis], hi[axis] = start, min(hi[axis], start + chunk)
     return lo, hi
@@ -108,7 +124,7 @@ def owned_intervals(nd, side, participant):
     box = owned_box(nd, side, participant)
     if box is None:
         return np.empty((0, 2), dtype=np.int64)
-    return _box_intervals(naive_of(nd).global_tensor_meta.global_shape, box)
+    return _box_intervals(tensor_shape(naive_of(nd).global_tensor_meta), box)
 
 
 def _box_intervals(shape, box):
@@ -144,6 +160,14 @@ def iv_prefix(intervals, points):
 class Ownership:
     box: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]
 
+    def __post_init__(self):
+        shape, lo, hi = self.box
+        object.__setattr__(
+            self,
+            "box",
+            (_normalized_shape(shape), tuple(map(int, lo)), tuple(map(int, hi))),
+        )
+
     @property
     def numel(self):
         _, lo, hi = self.box
@@ -155,14 +179,10 @@ class Ownership:
         return _box_intervals(shape, (lo, hi))
 
 
-def _geometry_at(naive, shape, coords):
-    tensor_shape = tuple(naive.global_tensor_meta.global_shape)
-    lo, hi = _box_at(naive, shape, coords)
-    return Ownership((tensor_shape, tuple(lo), tuple(hi)))
-
-
 def box_linear_bounds(box):
     shape, lo, hi = box
+    shape = _normalized_shape(shape)
+    lo, hi = tuple(map(int, lo)), tuple(map(int, hi))
     first, last = 0, 0
     for dim, start, stop in zip(shape, lo, hi):
         first = first * dim + start
@@ -172,6 +192,7 @@ def box_linear_bounds(box):
 
 def nonempty_columns(nd):
     naive = naive_of(nd)
+    shape = tensor_shape(naive.global_tensor_meta)
     cells = _mesh(naive.mesh)
     positions = {}
     for index, value in enumerate(cells.flat):
@@ -186,7 +207,8 @@ def nonempty_columns(nd):
             )
         index = indices[0]
         coords = (index,) if cells.ndim == 1 else np.unravel_index(index, cells.shape)
-        owned = _geometry_at(naive, cells.shape, coords)
+        lo, hi = _box_at(naive, shape, cells.shape, coords)
+        owned = Ownership((shape, tuple(lo), tuple(hi)))
         if owned.numel:
             columns[rank] = owned
     return columns

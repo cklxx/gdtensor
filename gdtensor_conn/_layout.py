@@ -7,7 +7,7 @@ from gdtensor.builder import (
     global_tensor_meta_of,
     leader_tensor_component_pos_of,
 )
-from ._geometry import Ownership, nonempty_columns
+from ._geometry import Ownership, itemsize_of, nonempty_columns, tensor_shape
 from ._result import invalid, not_found
 
 
@@ -98,17 +98,24 @@ def _file_payload(layout, pos, files, paths, by_identity):
 
 
 def build_payload_index(table, layout):
+    geometry = []
+    for nd in table.named_d_tensors:
+        meta = global_tensor_meta_of(nd)
+        tensor_shape(meta)
+        geometry.append((nonempty_columns(nd), itemsize_of(meta)))
     files, slots, by_identity = {}, {}, {}
     paths = _file_paths_by_list(layout)
-    for order, nd in enumerate(table.named_d_tensors):
-        for rank, owned in nonempty_columns(nd).items():
+    for order, (nd, (columns, itemsize)) in enumerate(
+        zip(table.named_d_tensors, geometry)
+    ):
+        for rank, owned in columns.items():
             pos = TensorComponentPos(nd.global_tensor_id, rank)
             fp = _file_payload(layout, pos, files, paths, by_identity)
             slot = SlotPayload(
                 pos,
                 order,
                 owned,
-                global_tensor_meta_of(nd).itemsize,
+                itemsize,
                 fp.payload_size,
             )
             fp.slots.append(slot)

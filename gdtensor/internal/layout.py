@@ -22,6 +22,7 @@ from .dtensor import (
     DTensorTable,
     global_tensor_meta_of,
     box_to_intervals,
+    itemsize_of,
     order_of,
     storage_columns,
 )
@@ -337,7 +338,7 @@ def build_payload_index(
             nd = table.named_d_tensors[t]
             pos = TensorComponentPos(nd.global_tensor_id, w)
             _check_slot_entry(layout, pos, lst, slots, entry_matches)
-            itemsize = global_tensor_meta_of(nd).itemsize
+            itemsize = itemsize_of(global_tensor_meta_of(nd))
             sp = SlotPayload(pos, t, owned, itemsize, off, owned.numel * itemsize)
             off += sp.nbytes
             fp.slots.append(sp)

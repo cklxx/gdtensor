@@ -168,7 +168,9 @@ def _try_tile(method, key, tile, buffer):
     if method is None:
         return False
     result = method(key, tile.base, tile.width, tile.counts, tile.strides, buffer)
-    if result is NotImplemented:
+    if result is NotImplemented or (
+        type(result) is Ok and result.value is NotImplemented
+    ):
         return False
     must_ok(result)
     return True

@@ -35,7 +35,7 @@ import gdtensor.io as gio
 import gdtensor.tag as gt
 from gdtensor import Result
 from gdtensor_conn.formats import make_storage_view
-from gdtensor_conn.iobackend import FileIO
+from gdtensor_conn.iobackend import FileIO, IoTracer
 from tests.support.cache_oracle import ResidentCache, storage_schema
 from tests.support.cluster_sim import Cluster, NodeCache
 
@@ -115,7 +115,7 @@ def _save_real(root, fmt: str, start: int = 0):
 
 def _load_view(root, st, layout, fmt: str):
     """A fresh storage view with a fresh FileIO for read counting."""
-    io = FileIO()
+    io = FileIO(IoTracer(record_events=True))
     sv = make_storage_view(["w"], st, layout, str(root), io, dcp_mode="process")
     return sv, io
 

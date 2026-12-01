@@ -42,7 +42,7 @@ from gdtensor.builder import (
     TensorComponentPos,
     global_tensor_meta_of,
 )
-from ._geometry import box_linear_bounds, nbytes_of, numel_of, owned_box
+from ._geometry import box_linear_bounds, nbytes_of, numel_of, owned_box, tensor_shape
 from ._layout import PayloadIndex, SlotPayload, build_payload_index, pos_key
 from ._result import catch, invalid, io_error, not_found
 from .iobackend import FileIO, SdkFileIO
@@ -112,7 +112,7 @@ def safetensors_header(table: DTensorTable, index: PayloadIndex, path: str) -> b
             begin = s.contiguous_payload_offset
             header[nd.global_tensor_id] = {
                 "dtype": meta.dtype,
-                "shape": list(meta.global_shape),
+                "shape": list(tensor_shape(meta)),
                 "data_offsets": [begin, begin + nbytes_of(meta)],
             }
             continue
@@ -455,7 +455,7 @@ def _safetensors_slot_offset(table, slot, header, seen, path, full):
     meta = global_tensor_meta_of(nd)
     if tid in header:
         entry = header[tid]
-        expected_shape, expected_size = list(meta.global_shape), nbytes_of(meta)
+        expected_shape, expected_size = list(tensor_shape(meta)), nbytes_of(meta)
         first = seen.setdefault(slot.tensor_order, slot.contiguous_payload_offset)
         begin = entry["data_offsets"][0] + slot.contiguous_payload_offset - first
     elif f"{tid}/slot{slot.pos.rank}" in header:

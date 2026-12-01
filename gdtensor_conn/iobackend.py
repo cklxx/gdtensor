@@ -11,7 +11,9 @@ import os
 import threading
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import repeat
 from math import prod
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Protocol, Tuple, TypeVar
@@ -35,7 +37,7 @@ class IoRecord:
 class IoTracer:
     """Count bytes and operations, with optional per-operation records."""
 
-    def __init__(self, record_events: bool = True) -> None:
+    def __init__(self, record_events: bool = False) -> None:
         self.record_events = record_events
         self._lock = threading.Lock()
         self.records: List[IoRecord] = []
@@ -63,30 +65,54 @@ class IoTracer:
             self._count(op, size)
 
 
+@dataclass
+class _FdEntry:
+    fd: int
+    leases: int = 0
+    pending_close: bool = False
+
+
 class FdPool:
-    """Per-rank file descriptor cache."""
+    """Per-rank file descriptors, kept alive by leases for in-flight IO."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._fds: Dict[Tuple[int, str, str], int] = {}
+        self._fds: Dict[Tuple[int, str, str], _FdEntry] = {}
 
-    def get(self, rank: int, path: str, mode: str) -> int:
+    @contextmanager
+    def lease(self, rank: int, path: str, mode: str):
         key = (rank, path, mode)
         with self._lock:
-            return self._get_unlocked(key)
+            entry = self._get_unlocked(key)
+            entry.leases += 1
+        try:
+            yield entry.fd
+        finally:
+            self._release(entry, mode)
 
     def _get_unlocked(self, key):
-        fd = self._fds.get(key)
-        if fd is None:
+        entry = self._fds.get(key)
+        if entry is None:
             _, path, mode = key
-            fd = _open_fd(path, mode)
-            self._fds[key] = fd
-        return fd
+            entry = self._fds[key] = _FdEntry(_open_fd(path, mode))
+        return entry
+
+    def _release(self, entry, mode):
+        with self._lock:
+            entry.leases -= 1
+            close = entry.pending_close and entry.leases == 0
+        if not close:
+            return
+        err = _close_fd(entry.fd, mode)
+        if err is not None:
+            raise err
 
     def _close(self, keys):
         err: Optional[BaseException] = None
         for key in keys:
-            exc = _close_fd(self._fds.pop(key), key[2])
+            entry = self._fds.pop(key)
+            entry.pending_close = True
+            exc = None if entry.leases else _close_fd(entry.fd, key[2])
             err = exc if err is None else err
         if err is not None:
             raise err
@@ -112,8 +138,11 @@ def _close_fd(fd: int, mode: str) -> Optional[BaseException]:
             os.fsync(fd)
     except BaseException as exc:
         err = exc
-    finally:
+    try:
         os.close(fd)
+    except BaseException as exc:
+        if err is None:
+            err = exc
     return err
 
 
@@ -150,7 +179,9 @@ def _strided_offsets(base, counts, strides):
         yield base
         return
     step = strides[0]
-    offsets = range(base, base + counts[0] * step, step)
+    offsets = (
+        range(base, base + counts[0] * step, step) if step else repeat(base, counts[0])
+    )
     if len(counts) == 1:
         yield from offsets
         return
@@ -260,42 +291,51 @@ class FileIO:
             os.fsync(f.fileno())
 
     def identity(self, rank: int, path: str, check_open: bool) -> tuple:
-        return _file_identity(
-            path, self.fds.get(rank, path, "r") if check_open else None
-        )
+        if not check_open:
+            return _file_identity(path)
+        with self.fds.lease(rank, path, "r") as fd:
+            return _file_identity(path, fd)
 
     def pwrite(self, rank: int, path: str, offset: int, data) -> None:
-        fd = self.fds.get(rank, path, "w")
         view = memoryview(data)
-        pwrite_all(fd, view, offset)
-        self.tracer._track(rank, "pwrite", path, offset, len(view))
+        with self.fds.lease(rank, path, "w") as fd:
+            pwrite_all(fd, view, offset)
+            self.tracer._track(rank, "pwrite", path, offset, len(view))
 
     def pread(self, rank: int, path: str, offset: int, size: int) -> bytes:
         if size == 0:
             return b""
-        fd = self.fds.get(rank, path, "r")
-        out = _pread_all(fd, offset, size)
-        self.tracer._track(rank, "pread", path, offset, len(out))
-        _check_read_size(path, offset, size, len(out))
+        with self.fds.lease(rank, path, "r") as fd:
+            out = _pread_all(fd, offset, size)
+            self.tracer._track(rank, "pread", path, offset, len(out))
+            _check_read_size(path, offset, size, len(out))
         return out
 
     def _pwrite_strided(self, rank, path, base, width, counts, strides, data):
+        if width == 0 or not all(counts):
+            return
         if getattr(self.pwrite, "__func__", None) is not _POSIX_PWRITE:
             _external_write(self, rank, path, base, width, counts, strides, data)
             return
         assert len(data) == width * prod(counts)
         width, counts, strides = _coalesced(width, counts, strides)
-        fd = self.fds.get(rank, path, "w")
-        _write_fd_tile(self.tracer, fd, rank, path, base, width, counts, strides, data)
+        with self.fds.lease(rank, path, "w") as fd:
+            _write_fd_tile(
+                self.tracer, fd, rank, path, base, width, counts, strides, data
+            )
 
     def _pread_strided(self, rank, path, base, width, counts, strides, buffer):
+        if width == 0 or not all(counts):
+            return
         if getattr(self.pread, "__func__", None) is not _POSIX_PREAD:
             _external_read(self, rank, path, base, width, counts, strides, buffer)
             return
         assert len(buffer) == width * prod(counts)
         width, counts, strides = _coalesced(width, counts, strides)
-        fd = self.fds.get(rank, path, "r")
-        _read_fd_tile(self.tracer, fd, rank, path, base, width, counts, strides, buffer)
+        with self.fds.lease(rank, path, "r") as fd:
+            _read_fd_tile(
+                self.tracer, fd, rank, path, base, width, counts, strides, buffer
+            )
 
 
 _POSIX_PWRITE = FileIO.pwrite
@@ -311,7 +351,7 @@ def _write_fd_tile(tracer, fd, rank, path, base, width, counts, strides, data):
             packed += width
             event and event(rank, "pwrite", path, offset, width)
     finally:
-        if event is None:
+        if event is None and packed:
             tracer._count("pwrite", packed, packed // width)
 
 
@@ -328,7 +368,7 @@ def _read_fd_tile(tracer, fd, rank, path, base, width, counts, strides, buffer):
             event and event(rank, "pread", path, offset, size)
             _check_read_size(path, offset, width, size)
     finally:
-        if event is None:
+        if event is None and operations:
             tracer._count("pread", packed, operations)
 
 

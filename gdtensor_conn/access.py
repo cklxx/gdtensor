@@ -78,11 +78,18 @@ class StorageDataAccessor(DTensorDataAccessor):
         return self._file_offset(rng.file_path, start, start + rng.size)
 
     def _strided_offset(self, path, base, width, counts, strides):
-        end = (
-            base
-            + width
-            + sum((count - 1) * step for count, step in zip(counts, strides))
-        )
+        if (
+            width < 0
+            or len(counts) != len(strides)
+            or any(count < 0 for count in counts)
+            or any(step < 0 for step in strides)
+        ):
+            raise invalid("global_range", "invalid tile width, counts, or strides")
+        end = base
+        if width and all(counts):
+            end += width + sum(
+                (count - 1) * step for count, step in zip(counts, strides)
+            )
         return self._file_offset(path, base, end)
 
     @catch

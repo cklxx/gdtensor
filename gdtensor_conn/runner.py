@@ -18,7 +18,7 @@ from gdtensor.io import rank_load, rank_save
 from .coord import ProcessCoordinator, ThreadCoordinator
 from gdtensor.builder import ComputeDTensorsView, DTensorTable, GDTensorIOError
 from .formats import make_storage_view
-from .iobackend import FileIO
+from .iobackend import FileIO, IoTracer
 from gdtensor.builder import Err, Ok
 from gdtensor_conn.fabric import ComputeDataAccessor, ComputeFabric
 
@@ -92,7 +92,7 @@ def load_threads(
 
 def _proc_main(rank, op, table, storage_table, layout, root, coord, fill, q):
     try:
-        io = FileIO()
+        io = FileIO(IoTracer(record_events=True))
         fabric = ComputeFabric(table).allocate(
             [rank], fill=fill if op == "save" else None
         )
