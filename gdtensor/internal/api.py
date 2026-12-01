@@ -17,18 +17,19 @@ from typing import Any
 
 import numpy as np
 
+from ._strided import COPY_BATCH_BYTES, tile_chunks
 from .dtensor import metadata_only_table
 from .plan import (
-    d_tensors_view_rank_plan_load,
-    d_tensors_view_rank_plan_save,
-    validate_rank_load,
-    validate_rank_save,
+    _plan_load_compact,
+    _plan_save_compact,
+    _validate_compact_load,
+    _validate_compact_save,
 )
-from .ranges import CopyPlan, RangeFromComputeView
+from .ranges import CopyPlan, RangeFromComputeView, RangeFromStorageView
 from .result import Fail, as_error, catch, check_failed, invalid, must_ok
 from .views import ComputeDTensorsView, StorageDTensorsView
 from .. import Result
-from ..access import _content_digest
+from ..access import _content_digest, _strided_method
 from .products import Ok
 
 try:
@@ -99,7 +100,7 @@ def _join_bytes(chunks) -> bytes:
     return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
-def _write(dst_acc, dst, data: bytes) -> None:
+def _write(dst_acc, dst, data: bytes | memoryview) -> None:
     written = 0
     view = np.frombuffer(data, dtype=np.uint8)
     source = view.ctypes.data
@@ -127,14 +128,84 @@ def _copy(plan: CopyPlan, src_view, dst_view) -> None:
         _write(dst_view.data_accessor, dst, _read(src_view.data_accessor, src))
 
 
-def _log_plan(operation, rank, plan):
-    _LOG.info(
-        "%s rank=%d phase=plan pairs=%d bytes=%d",
-        operation,
-        rank,
-        len(plan),
-        sum(src.size for src, _ in plan),
+def _copy_compact(plan, src_view, dst_view, *, saving):
+    if plan.legacy is not None:
+        _copy(plan.legacy, src_view, dst_view)
+        return
+    src, dst = src_view.data_accessor, dst_view.data_accessor
+    read = _strided_method(src, "_read_strided_to_buffer", "read_to_buffer")
+    write = _strided_method(dst, "_write_strided_from_buffer", "write_from_buffer")
+    for copy in plan.transfers:
+        itemsize = plan.index.slots[copy.pos][1].itemsize
+        limit = COPY_BATCH_BYTES // itemsize * itemsize
+        _copy_tile(copy, src, dst, read, write, saving, limit)
+
+
+def _copy_tile(copy, src, dst, read, write, saving, limit):
+    compute = copy.pos.tensor_id, RangeFromComputeView, copy.compute
+    storage = copy.file_path, RangeFromStorageView, copy.storage
+    (src_key, src_range, src_tile), (dst_key, dst_range, dst_tile) = (
+        (compute, storage) if saving else (storage, compute)
     )
+    for a, b in tile_chunks(src_tile, dst_tile, limit):
+        if read is None and write is None:
+            _copy_rows(src, dst, src_key, dst_key, src_range, dst_range, a, b)
+        else:
+            buffer = memoryview(bytearray(a.size))
+            _read_tile(src, read, src_key, src_range, a, buffer)
+            _write_tile(dst, write, dst_key, dst_range, b, buffer)
+
+
+def _copy_rows(src, dst, src_key, dst_key, src_range, dst_range, a, b):
+    for src_offset, dst_offset in zip(a.offsets(), b.offsets()):
+        data = _read(src, src_range(src_key, src_offset, a.width))
+        _write(dst, dst_range(dst_key, dst_offset, b.width), data)
+
+
+def _try_tile(method, key, tile, buffer):
+    # A routing accessor can decline a key whose delegate only supports
+    # range callbacks. Declining must leave the buffer and payload untouched.
+    if method is None:
+        return False
+    result = method(key, tile.base, tile.width, tile.counts, tile.strides, buffer)
+    if result is NotImplemented:
+        return False
+    must_ok(result)
+    return True
+
+
+def _read_tile(accessor, read, key, make_range, tile, buffer):
+    if _try_tile(read, key, tile, buffer):
+        return
+    for packed, offset in enumerate(tile.offsets()):
+        start = packed * tile.width
+        buffer[start : start + tile.width] = _read(
+            accessor, make_range(key, offset, tile.width)
+        )
+
+
+def _write_tile(accessor, write, key, make_range, tile, buffer):
+    if _try_tile(write, key, tile, buffer):
+        return
+    for packed, offset in enumerate(tile.offsets()):
+        start = packed * tile.width
+        _write(
+            accessor,
+            make_range(key, offset, tile.width),
+            buffer[start : start + tile.width],
+        )
+
+
+def _log_plan(operation, rank, plan):
+    if not _LOG.isEnabledFor(logging.INFO):
+        return
+    if plan.legacy is None:
+        count = len(plan.transfers)
+        size = sum(copy.compute.size for copy in plan.transfers)
+    else:
+        count = len(plan.legacy)
+        size = sum(src.size for src, _ in plan.legacy)
+    _LOG.info("%s rank=%d phase=plan pairs=%d bytes=%d", operation, rank, count, size)
 
 
 def _session_view(view, session):
@@ -166,15 +237,16 @@ def d_tensors_view_rank_save(
         or type(storage_view) is not StorageDTensorsView
     ):
         raise invalid("views", "rank_save requires a compute view and a storage view")
-    plan = must_ok(d_tensors_view_rank_plan_save(rank, compute_view, storage_view))
-    assert isinstance(plan, list)
-    validate_rank_save(rank, compute_view, storage_view, plan)
+    plan = _plan_save_compact(rank, compute_view, storage_view)
+    _validate_compact_save(rank, compute_view, storage_view, plan)
     _log_plan("save", rank, plan)
     assert storage_view.begin_save is not None
     session = must_ok(storage_view.begin_save(storage_view, rank))
     assert session is not None
     try:
-        _copy(plan, compute_view, _session_view(storage_view, session))
+        _copy_compact(
+            plan, compute_view, _session_view(storage_view, session), saving=True
+        )
     except BaseException:
         _cleanup(session, "abort")
         raise
@@ -191,15 +263,16 @@ def d_tensors_view_rank_load(
         or type(storage_view) is not StorageDTensorsView
     ):
         raise invalid("views", "rank_load requires a compute view and a storage view")
-    plan = must_ok(d_tensors_view_rank_plan_load(rank, compute_view, storage_view))
-    assert isinstance(plan, list)
-    validate_rank_load(rank, compute_view, storage_view, plan)
+    plan = _plan_load_compact(rank, compute_view, storage_view)
+    _validate_compact_load(rank, compute_view, storage_view, plan)
     _log_plan("load", rank, plan)
     assert storage_view.begin_load is not None
     session = must_ok(storage_view.begin_load(storage_view, rank))
     assert session is not None
     try:
-        _copy(plan, _session_view(storage_view, session), compute_view)
+        _copy_compact(
+            plan, _session_view(storage_view, session), compute_view, saving=False
+        )
     except BaseException:
         _cleanup(session, "finish")
         raise

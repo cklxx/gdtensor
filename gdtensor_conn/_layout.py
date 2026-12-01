@@ -2,14 +2,12 @@
 
 from dataclasses import dataclass, field
 
-import numpy as np
-
 from gdtensor.builder import (
     TensorComponentPos,
     global_tensor_meta_of,
     leader_tensor_component_pos_of,
 )
-from ._geometry import iv_total, nonempty_columns
+from ._geometry import Ownership, nonempty_columns
 from ._result import invalid, not_found
 
 
@@ -21,13 +19,21 @@ def pos_key(pos):
 class SlotPayload:
     pos: TensorComponentPos
     tensor_order: int
-    intervals: np.ndarray
+    ownership: Ownership
     itemsize: int
     contiguous_payload_offset: int
 
     @property
     def nbytes(self):
-        return iv_total(self.intervals) * self.itemsize
+        return self.ownership.numel * self.itemsize
+
+    @property
+    def box(self):
+        return self.ownership.box
+
+    @property
+    def intervals(self):
+        return self.ownership.intervals
 
 
 @dataclass
@@ -95,13 +101,13 @@ def build_payload_index(table, layout):
     files, slots, by_identity = {}, {}, {}
     paths = _file_paths_by_list(layout)
     for order, nd in enumerate(table.named_d_tensors):
-        for rank, intervals in nonempty_columns(nd).items():
+        for rank, owned in nonempty_columns(nd).items():
             pos = TensorComponentPos(nd.global_tensor_id, rank)
             fp = _file_payload(layout, pos, files, paths, by_identity)
             slot = SlotPayload(
                 pos,
                 order,
-                intervals,
+                owned,
                 global_tensor_meta_of(nd).itemsize,
                 fp.payload_size,
             )

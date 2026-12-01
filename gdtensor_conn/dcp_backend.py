@@ -34,7 +34,6 @@ from gdtensor.builder import (
 from gdtensor.builder import Ok
 from gdtensor.session import StorageLoadSession, StorageSaveSession
 
-from ._geometry import iv_total
 from ._layout import PayloadIndex
 from ._result import catch, invalid, io_error, not_found
 
@@ -115,10 +114,8 @@ def _stage_for(root: str) -> _Stage:
         return stage
 
 
-def _slot_raw_bytes(nd, rank, intervals, stage: _Stage, on_disk: bool) -> bytes:
+def _slot_raw_bytes(nd, rank, stage: _Stage, on_disk: bool) -> bytes:
     """Raw element bytes of one rank's slot, in slot order."""
-    from ._geometry import nonempty_columns  # noqa: F401  (kept for symmetry)
-
     pos = TensorComponentPos(nd.global_tensor_id, rank)
     if on_disk:
         path = stage.path(pos)
@@ -146,9 +143,10 @@ def _assemble_tensor(nd, stage: _Stage, on_disk: bool):
     itemsize = meta.itemsize
     raw = bytearray(n * itemsize)
     filled = np.zeros(n, dtype=bool)
-    for rank, intervals in nonempty_columns(nd).items():
-        chunk = _slot_raw_bytes(nd, rank, intervals, stage, on_disk)
-        expect = iv_total(intervals) * itemsize
+    for rank, owned in nonempty_columns(nd).items():
+        chunk = _slot_raw_bytes(nd, rank, stage, on_disk)
+        intervals = owned.intervals
+        expect = owned.numel * itemsize
         if len(chunk) != expect:
             raise io_error(
                 "read",

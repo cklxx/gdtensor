@@ -36,15 +36,13 @@ import struct
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-import numpy as np
-
 from gdtensor.builder import (
     DTensorTable,
     PhysicalLayoutTable,
     TensorComponentPos,
     global_tensor_meta_of,
 )
-from ._geometry import nbytes_of, numel_of, owned_box
+from ._geometry import box_linear_bounds, nbytes_of, numel_of, owned_box
 from ._layout import PayloadIndex, SlotPayload, build_payload_index, pos_key
 from ._result import catch, invalid, io_error, not_found
 from .iobackend import FileIO, SdkFileIO
@@ -60,24 +58,26 @@ COMMIT_MARKER_NAME = ".gdtensor_committed"
 # ------------------------------------------------------------------ headers
 
 
+def _is_whole_tensor(group, numel):
+    end = 0
+    for slot in group:
+        first, last = box_linear_bounds(slot.box)
+        if first != end or last - first != slot.nbytes // slot.itemsize:
+            return False
+        end = last
+    return end == numel
+
+
 def _whole_tensors(table: DTensorTable, slots: List[SlotPayload]) -> Dict[int, bool]:
     by_t: Dict[int, List[SlotPayload]] = {}
     for slot in slots:
         by_t.setdefault(slot.tensor_order, []).append(slot)
-    out = {}
-    for t, group in by_t.items():
-        numel = numel_of(global_tensor_meta_of(table.named_d_tensors[t]))
-        iv = (
-            group[0].intervals
-            if len(group) == 1
-            else np.concatenate([slot.intervals for slot in group])
+    return {
+        t: _is_whole_tensor(
+            group, numel_of(global_tensor_meta_of(table.named_d_tensors[t]))
         )
-        out[t] = (
-            iv[0, 0] == 0
-            and iv[-1, 1] == numel
-            and bool(np.all(iv[1:, 0] == iv[:-1, 1]))
-        )
-    return out
+        for t, group in by_t.items()
+    }
 
 
 def _whole_tensor_files(

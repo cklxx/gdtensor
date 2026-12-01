@@ -1,5 +1,7 @@
 """Interpret public mesh metadata for simulated memory and file headers."""
 
+from dataclasses import dataclass
+from functools import cached_property
 from itertools import product
 from math import prod
 
@@ -138,6 +140,36 @@ def iv_prefix(intervals, points):
     return prefix[index] + points - intervals[index, 0]
 
 
+@dataclass(frozen=True)
+class Ownership:
+    box: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]
+
+    @property
+    def numel(self):
+        _, lo, hi = self.box
+        return prod(b - a for a, b in zip(lo, hi))
+
+    @cached_property
+    def intervals(self):
+        shape, lo, hi = self.box
+        return _box_intervals(shape, (lo, hi))
+
+
+def _geometry_at(naive, shape, coords):
+    tensor_shape = tuple(naive.global_tensor_meta.global_shape)
+    lo, hi = _box_at(naive, shape, coords)
+    return Ownership((tensor_shape, tuple(lo), tuple(hi)))
+
+
+def box_linear_bounds(box):
+    shape, lo, hi = box
+    first, last = 0, 0
+    for dim, start, stop in zip(shape, lo, hi):
+        first = first * dim + start
+        last = last * dim + stop - 1
+    return first, last + 1
+
+
 def nonempty_columns(nd):
     naive = naive_of(nd)
     cells = _mesh(naive.mesh)
@@ -153,14 +185,8 @@ def nonempty_columns(nd):
                 "mesh", "ambiguous rank or placements do not match mesh dimensions"
             )
         index = indices[0]
-        coords = (
-            (np.intp(index),)
-            if cells.ndim == 1
-            else np.unravel_index(index, cells.shape)
-        )
-        intervals = _box_intervals(
-            naive.global_tensor_meta.global_shape, _box_at(naive, cells.shape, coords)
-        )
-        if iv_total(intervals):
-            columns[rank] = intervals
+        coords = (index,) if cells.ndim == 1 else np.unravel_index(index, cells.shape)
+        owned = _geometry_at(naive, cells.shape, coords)
+        if owned.numel:
+            columns[rank] = owned
     return columns

@@ -84,7 +84,8 @@ def test_world3_rank2_middle_pread_bytes_match(tmp_path):
 
     # Each rank opens its own session (world=3).
     distcp = list(tmp_path.glob("__*.distcp"))[0]
-    for rank, intervals in sorted(nonempty_columns(target).items()):
+    for rank, owned in sorted(nonempty_columns(target).items()):
+        intervals = owned.intervals
         session = DcpLoadSession(rank, str(tmp_path), ct, layout, index)
         pos = gb.TensorComponentPos(tid, rank)
         got = session.get_file_offset(pos)

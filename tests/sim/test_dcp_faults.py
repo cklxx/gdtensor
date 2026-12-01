@@ -52,12 +52,12 @@ def test_stage_is_cleared_after_publish_no_stale_reuse(tmp_path):
     stage = db._Stage(str(tmp_path))
     # Simulate a fully-staged tensor then publish through the save path.
     from gdtensor.builder import global_tensor_meta_of
-    from gdtensor_conn._geometry import nonempty_columns, iv_total
+    from gdtensor_conn._geometry import nonempty_columns
 
     for nd in ct.named_d_tensors:
         meta = global_tensor_meta_of(nd)
-        for rank, intervals in nonempty_columns(nd).items():
-            slot_bytes = iv_total(intervals) * meta.itemsize
+        for rank, owned in nonempty_columns(nd).items():
+            slot_bytes = owned.numel * meta.itemsize
             stage.slots[(nd.global_tensor_id, rank)] = bytearray(slot_bytes)
     db._real_dcp_save(ct, stage, str(tmp_path), on_disk=False)
     # _real_dcp_save assembles+writes but does not clear; the session does.
@@ -116,15 +116,16 @@ def test_publish_failure_propagates_as_io_error(tmp_path):
 def test_write_integrity_correct_length_but_partial_coverage_raises(tmp_path):
     """A slot buffer of the right byte count must still fail if one owned
     interval was never filled: assembly checks filled.all() over every element."""
-    from gdtensor_conn._geometry import iv_total, nonempty_columns
+    from gdtensor_conn._geometry import nonempty_columns
     from gdtensor.builder import global_tensor_meta_of
 
     nd = _one_tensor()
     stage = db._Stage(str(tmp_path))
     rank = next(iter(nonempty_columns(nd)))
     meta = global_tensor_meta_of(nd)
-    intervals = nonempty_columns(nd)[rank]
-    total = iv_total(intervals) * meta.itemsize
+    owned = nonempty_columns(nd)[rank]
+    intervals = owned.intervals
+    total = owned.numel * meta.itemsize
     # Correct total byte length...
     buf = bytearray(total)
     # ...but leave the LAST interval's region as a non-written sentinel by

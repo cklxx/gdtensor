@@ -10,16 +10,18 @@ Terms:
 
 from __future__ import annotations
 
+from functools import cached_property
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
+from ._strided import Box
 from .builder_mixin import field_hash, make_builder_mixin
 from .dtensor import (
     DTensorTable,
     global_tensor_meta_of,
-    iv_total,
+    box_to_intervals,
     order_of,
     storage_columns,
 )
@@ -180,17 +182,18 @@ def file_path_of(
 # ------------------------------------------------------------- payload maps (internal)
 
 
-@dataclass(frozen=True)
+@dataclass
 class SlotPayload:
     pos: TensorComponentPos
     tensor_order: int
-    intervals: np.ndarray  # owned element intervals, ascending
+    box: Box
     itemsize: int
     contiguous_payload_offset: int  # bytes, inside its file
+    nbytes: int
 
-    @property
-    def nbytes(self) -> int:
-        return iv_total(self.intervals) * self.itemsize
+    @cached_property
+    def intervals(self) -> np.ndarray:
+        return box_to_intervals(self.box.shape, self.box.lo, self.box.hi)
 
 
 @dataclass
@@ -199,7 +202,7 @@ class FilePayload:
     leader: TensorComponentPos
     slots: List[SlotPayload] = field(default_factory=list)
 
-    @property
+    @cached_property
     def payload_size(self) -> int:
         return sum(s.nbytes for s in self.slots)
 
@@ -210,7 +213,8 @@ class PayloadIndex:
 
     files: Dict[str, FilePayload]
     slots: Dict[TensorComponentPos, Tuple[str, SlotPayload]]
-    disjoint_tensors: set[str] = field(default_factory=set)
+    disjoint_tensors: set[str]
+    slots_by_tensor: dict[str, list[TensorComponentPos]]
 
 
 _ListGroup = Tuple[DisjointStorageMeshList, List[TensorComponentPos]]
@@ -263,9 +267,9 @@ def unique_lists(
 
 def _nonempty_cells(lst, columns):
     for tensor, rank in list_cells(lst):
-        intervals = columns[tensor].get(rank)
-        if intervals is not None:
-            yield tensor, rank, intervals
+        owned = columns[tensor].get(rank)
+        if owned is not None:
+            yield tensor, rank, owned
 
 
 def grouped_file_paths(layout: PhysicalLayoutTable):
@@ -329,18 +333,22 @@ def build_payload_index(
             )
         fp = FilePayload(path=path, leader=leader)
         off = 0
-        for t, w, iv in _nonempty_cells(lst, cols_by_row):
+        for t, w, owned in _nonempty_cells(lst, cols_by_row):
             nd = table.named_d_tensors[t]
             pos = TensorComponentPos(nd.global_tensor_id, w)
             _check_slot_entry(layout, pos, lst, slots, entry_matches)
-            sp = SlotPayload(pos, t, iv, global_tensor_meta_of(nd).itemsize, off)
+            itemsize = global_tensor_meta_of(nd).itemsize
+            sp = SlotPayload(pos, t, owned, itemsize, off, owned.numel * itemsize)
             off += sp.nbytes
             fp.slots.append(sp)
             slots[pos] = (path, sp)
         if path in files:
             raise invalid("file_paths", f"two lists map to one path {path}")
         files[path] = fp
-    return PayloadIndex(files, slots, disjoint_tensors)
+    by_tensor: dict[str, list[TensorComponentPos]] = {}
+    for pos in sorted(slots, key=lambda pos: pos.rank):
+        by_tensor.setdefault(pos.tensor_id, []).append(pos)
+    return PayloadIndex(files, slots, disjoint_tensors, by_tensor)
 
 
 def _check_slot_entry(layout, pos, meshes, slots, entry_matches):

@@ -22,6 +22,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ._strided import Box
 from .builder_mixin import field_hash, make_builder_mixin
 from .mesh import mesh_coords, resolve_compute_mesh, resolve_storage_mesh
 from .result import Fail, catch, invalid, not_found
@@ -435,6 +436,16 @@ def owned_intervals(nd: NamedDTensor, side: str, participant: int) -> np.ndarray
     return box_to_intervals(naive_of(nd).global_tensor_meta.global_shape, *box)
 
 
+def owned_geometry(nd: NamedDTensor, side: str, participant: int) -> Optional[Box]:
+    bounds = owned_box(nd, side, participant)
+    if bounds is None:
+        return None
+    lo, hi = bounds
+    return Box(
+        tuple(naive_of(nd).global_tensor_meta.global_shape), tuple(lo), tuple(hi)
+    )
+
+
 def storage_columns(nd):
     """Nonempty storage ownership and whether different slots can overlap."""
     naive = naive_of(nd)
@@ -445,6 +456,7 @@ def storage_columns(nd):
         if rank >= 0:
             positions.setdefault(rank, []).append(index)
     out = {}
+    tensor_shape = tuple(naive.global_tensor_meta.global_shape)
     for rank, indices in sorted(positions.items()):
         if len(indices) != 1:
             raise invalid(
@@ -456,11 +468,10 @@ def storage_columns(nd):
             if cells.ndim == 1
             else tuple(map(int, np.unravel_index(index, cells.shape)))
         )
-        iv = box_to_intervals(
-            naive.global_tensor_meta.global_shape, *box_of(naive, cells.shape, coords)
-        )
-        if iv_total(iv) > 0:
-            out[rank] = iv
+        lo, hi = box_of(naive, cells.shape, coords)
+        box = Box(tensor_shape, tuple(lo), tuple(hi))
+        if box.numel > 0:
+            out[rank] = box
     disjoint = len(out) <= 1 or all(
         size == 1 or type(p) is Shard for p, size in zip(naive.placements, cells.shape)
     )

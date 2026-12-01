@@ -8,7 +8,7 @@ their scope is stated explicitly below.
 ## Runtime source pins
 
 - `gdtensor/internal/api.py`
-  `sha256 8073f8c01a638a8304202203cca8a6a6076124dfe48999c76457c017f04dae35`.
+  `sha256 545cd23d9a89d20ee90cb59e5104659debf5fa2d9678fdbe3e736ffbae68a8fb`.
 - `gdtensor/internal/propagation.py`
   `sha256 2f25d40fb34c2e7f791b42f1fc113f86bb14463eac3293784f727490052dd65a`.
 - `gdtensor/internal/write_chain.py`
