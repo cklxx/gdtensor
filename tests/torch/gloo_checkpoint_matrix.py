@@ -225,15 +225,15 @@ def _cache_view(table, root, namespace, nodes):
 
 def _chain(mode, source, destination, table, root, case, world):
     if mode == "direct":
-        return gb.DirectDTensorsRWChain(src=source, dst=destination), []
+        return gb.DirectDTensorsCopyChain(src=source, dst=destination), []
     one, one_acc = _cache_view(table, root / "one", f"{case}-one", (0,))
     if mode == "one":
-        chain = gb.OneLayerCachedDTensorsRWChain(
+        chain = gb.OneLayerCachedDTensorsCopyChain(
             src=source, cache=one, dst=destination, num_ranks_per_node=world
         )
         return chain, [one_acc]
     two, two_acc = _cache_view(table, root / "two", f"{case}-two", (0,))
-    chain = gb.TwoLayerCachedDTensorsRWChain(
+    chain = gb.TwoLayerCachedDTensorsCopyChain(
         src=source,
         first_cache=one,
         second_cache=two,

@@ -8,13 +8,13 @@ their scope is stated explicitly below.
 ## Runtime source pins
 
 - `gdtensor/internal/api.py`
-  `sha256 8f93142aac533315db54b922ce7b20484232bb08024fe341f4a0bf0e95058d61`.
+  `sha256 2aeab97bbe57adbb987c02500619c10f979ffaf787b8e25b9235a9710f990c95`.
 - `gdtensor/internal/propagation.py`
-  `sha256 2f25d40fb34c2e7f791b42f1fc113f86bb14463eac3293784f727490052dd65a`.
+  `sha256 e1aaaf025c8786818db48e37e3ebc010910cd207525b06a61a6430837a246e2c`.
 - `gdtensor/internal/write_chain.py`
-  `sha256 c49335179b28b357a7fd8e45b93fc6ca418bb53dc2f007e915d977ddf0baf4ed`.
+  `sha256 2811bd5aaaee92d4a4b4c40d96ad5f67113d931dd77ac732eead5fa76d290276`.
 - `gdtensor/internal/write_propagation.py`
-  `sha256 67d5467a25369a1be9e496b1ff59c5cfaaf0a744fd6469c1282425a2f0cb9b4d`.
+  `sha256 138c631ae467dfeec14a813a8c4aef8724642c45bfaeca4f670889ab7846142c`.
 
 `scripts/formal_gate.sh` fails if either pin differs from the checked-out file.
 It also records both hashes in its generated manifest. A hash match verifies
@@ -182,7 +182,7 @@ locking. Related runtime constraints are:
 
 # WriteChainPropagation.tla — current runtime mapping
 
-The fixed instance is the dual two-layer write fan-in (`DTensorsRWChain` write direction with `CacheMesh.spatial: Shard`): layer 0 (`first_cache`) has nodes 1 and 2, each holding one 4-byte segment staged by its local compute rank; layer 1 (`second_cache`) is convergence node 0 with one 8-byte segment consuming edge pieces `<<1, 0, 4>>` and `<<2, 4, 4>>` before flushing to storage.
+The fixed instance is the dual two-layer write fan-in (`DTensorsWriteChain` with `CacheMesh.spatial: Shard`): layer 0 (`first_cache`) has nodes 1 and 2, each holding one 4-byte segment staged by its local compute rank; layer 1 (`second_cache`) is convergence node 0 with one 8-byte segment consuming edge pieces `<<1, 0, 4>>` and `<<2, 4, 4>>` before flushing to storage.
 
 ## Plan field map (`internal/write_propagation.py`)
 

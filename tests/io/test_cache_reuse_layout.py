@@ -299,7 +299,7 @@ def _build(root, values, points, placement, steps, width=1):
         for c, nodes in zip(caches, ([0], [0, 1]))
     ]
     chains = [
-        gb.TwoLayerCachedDTensorsRWChain(
+        gb.TwoLayerCachedDTensorsCopyChain(
             src=src,
             first_cache=views[0],
             second_cache=views[1],

@@ -102,9 +102,9 @@ class WriteChainPlan:
 
 
 def write_cache_layers(chain) -> list:
-    from .chain import OneLayerCachedDTensorsRWChain
+    from .chain import OneLayerCachedDTensorsCopyChain
 
-    if type(chain) is OneLayerCachedDTensorsRWChain:
+    if type(chain) is OneLayerCachedDTensorsCopyChain:
         return [chain.cache]
     return [chain.first_cache, chain.second_cache]
 

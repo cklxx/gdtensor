@@ -199,9 +199,9 @@ def _build(case) -> dict[str, Any]:
         num_ranks_per_node=case["k"],
     )
     if len(views) == 1:
-        chain = gb.OneLayerCachedDTensorsRWChain(cache=views[0], **common)
+        chain = gb.OneLayerCachedDTensorsCopyChain(cache=views[0], **common)
     else:
-        chain = gb.TwoLayerCachedDTensorsRWChain(
+        chain = gb.TwoLayerCachedDTensorsCopyChain(
             first_cache=views[0], second_cache=views[1], **common
         )
     return dict(

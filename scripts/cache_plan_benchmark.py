@@ -87,7 +87,7 @@ def build_chain(entries, checkpoint, cache_root, ranks):
         view = shapes._cache_view(cache, tids, sizes, 1, nodes, 1)
         retag(view.d_tensor_table, entries)
         views.append(view)
-    return gb.TwoLayerCachedDTensorsRWChain(
+    return gb.TwoLayerCachedDTensorsCopyChain(
         src=src,
         first_cache=views[0],
         second_cache=views[1],
