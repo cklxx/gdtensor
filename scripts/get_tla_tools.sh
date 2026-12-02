@@ -17,16 +17,17 @@
 #       TLA2TOOLS_JAR="$(scripts/get_tla_tools.sh)" bash formal/tla/run_tlc.sh
 #
 # Pin provenance: official tlaplus/tlaplus GitHub release v1.8.0 asset
-#   tla2tools.jar: asset 802643225, updated 2026-11-28T00:50:10Z.
+#   tla2tools.jar: asset 819078360, updated 2026-12-01T20:23:05Z.
 # The upstream v1.8.0 asset was replaced in place again. The current SHA
-# matches the official GitHub release asset digest, verified on 2026-11-30;
-# previous assets (718777374, 749260120, 768714348, 793969300) no longer match
-# the release tag. Re-pin only after verifying the official asset and its digest.
+# matches the official GitHub release asset digest, verified on 2026-12-02;
+# previous assets (718777374, 749260120, 768714348, 793969300, 802643225) no
+# longer match the release tag. Re-pin only after verifying the official asset
+# and its digest.
 set -euo pipefail
 
 TLA2TOOLS_VERSION="v1.8.0"
 TLA2TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
-TLA2TOOLS_SHA256="df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469"
+TLA2TOOLS_SHA256="71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
