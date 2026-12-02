@@ -228,7 +228,9 @@ def main(argv=None) -> dict:
         )
     else:
         fab = ComputeFabric(ct).allocate(fill=fill_pattern)
-        res, wio = save_threads(ct, st, lay, a.root, fab, p.world)
+        res, wio = save_threads(
+            ct, st, lay, a.root, fab, p.world, FileIO(IoTracer(record_events=True))
+        )
         wrecs = wio.tracer.records
     t_save = time.perf_counter() - t0
     bad = {r: x.value for r, x in res.items() if type(x).__name__ != "Ok"}
@@ -244,7 +246,7 @@ def main(argv=None) -> dict:
     ct2 = compute_table(m, lp)
     fab2 = ComputeFabric(ct2).allocate()
     t1 = time.perf_counter()
-    rio = FileIO(IoTracer())
+    rio = FileIO(IoTracer(record_events=True))
     res2, _ = load_threads(ct2, st, lay, a.root, fab2, lp.world, rio)
     t_load = time.perf_counter() - t1
     bad = {r: x.value for r, x in res2.items() if type(x).__name__ != "Ok"}

@@ -133,6 +133,36 @@ def _content_digest(value) -> str:
     return _hashlib.sha256(payload).hexdigest()
 
 
+def _strided_method(accessor, fast, standard):
+    """An inherited fast path must respect subclasses overriding callbacks."""
+    instance = getattr(accessor, "__dict__", {})
+    if fast in instance:
+        return getattr(accessor, fast)
+    if standard in instance:
+        return None
+    for cls in type(accessor).__mro__:
+        if fast in vars(cls):
+            break
+        if standard in vars(cls):
+            return None
+    method = getattr(accessor, fast, None)
+    original = getattr(method, "_range_callback", None)
+    callback = getattr(accessor, standard, None)
+    if original is not None and getattr(callback, "__func__", None) is not original:
+        return None
+    return method
+
+
+def _bind_strided_to(callback):
+    """Keep the fast path tied to the range callback it can replace."""
+
+    def bind(method):
+        method._range_callback = callback
+        return method
+
+    return bind
+
+
 class DTensorDataAccessor(_abc.ABC, _Generic[_RangeT]):
     @_abc.abstractmethod
     def read_to_buffer(

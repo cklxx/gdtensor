@@ -27,7 +27,7 @@ import gdtensor.session as gs
 import gdtensor.tag as gt
 from gdtensor_conn.file_cache import DiskNodeCache
 from gdtensor_conn.formats import make_storage_view
-from gdtensor_conn.iobackend import FileIO
+from gdtensor_conn.iobackend import FileIO, IoTracer
 from tests.support.cluster_sim import Cluster, NodeCache, parent_of
 from tests.support.memory import Memory
 
@@ -661,7 +661,7 @@ def test_real_safetensors_and_disk_node_cache_multi_generation(
     active_data = [gen1_data]
 
     root = tmp_path / "ckpt"
-    io_backend = FileIO()
+    io_backend = FileIO(IoTracer(record_events=True))
     st_mesh = gb.SlotOuterProductMesh(
         gb.ArrangedMesh(gt.ConstantOne(1)), gb.LiteralMesh([0], gt.WorldSize(world))
     )

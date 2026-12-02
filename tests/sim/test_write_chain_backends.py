@@ -31,7 +31,7 @@ import gdtensor.tag as gt
 from gdtensor_conn.coord import ThreadCoordinator
 from gdtensor_conn.file_cache import DiskNodeCache
 from gdtensor_conn.formats import COMMIT_MARKER_NAME, make_storage_view
-from gdtensor_conn.iobackend import FileIO, SdkFileIO
+from gdtensor_conn.iobackend import FileIO, IoTracer, SdkFileIO
 from gdtensor_conn.models import (
     ParallelConfig,
     layout_builder,
@@ -286,7 +286,7 @@ def test_2d_col_sharded_chain_save_coalesces_pwrite_syscalls(
     values = _model_values(ct)
     source = ArrayFabric(ct, points, values)
 
-    direct_io = FileIO()
+    direct_io = FileIO(IoTracer(record_events=True))
     direct_root = str(tmp_path / "direct")
     _, _, direct_sv = _build_backend_views(
         direct_root,
@@ -301,7 +301,7 @@ def test_2d_col_sharded_chain_save_coalesces_pwrite_syscalls(
     run_ranks(world, lambda r: gio.rank_save(r, source.view(r), direct_sv))
     direct_pwrites = [rec for rec in direct_io.tracer.records if rec.op == "pwrite"]
 
-    cached_io = FileIO()
+    cached_io = FileIO(IoTracer(record_events=True))
     cached_root = str(tmp_path / "cached")
     _, _, cached_sv = _build_backend_views(
         cached_root,
@@ -348,7 +348,7 @@ def test_2d_col_sharded_chain_save_coalesces_pwrite_syscalls(
         len(direct_pwrites),
     )
 
-    two_io = FileIO()
+    two_io = FileIO(IoTracer(record_events=True))
     two_root = str(tmp_path / "cached2")
     _, _, two_sv = _build_backend_views(
         two_root,

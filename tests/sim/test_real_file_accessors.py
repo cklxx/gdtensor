@@ -18,7 +18,7 @@ import gdtensor.io as gio
 import gdtensor.tag as gt
 from gdtensor import Result
 from gdtensor_conn.formats import make_storage_view
-from gdtensor_conn.iobackend import FileIO
+from gdtensor_conn.iobackend import FileIO, IoTracer
 from tests.support.cache_oracle import storage_schema
 from tests.support.oracle import ArrayFabric
 
@@ -42,7 +42,7 @@ def _fixture(root, fmt, size=17):
     )
     values = {"w": np.arange(size, dtype=np.uint8)}
     points = {0: {"w": np.arange(size)}}
-    io = FileIO()
+    io = FileIO(IoTracer(record_events=True))
     sv = make_storage_view(["w"], st, layout, str(root), io, dcp_mode="process")
     return ct, st, layout, values, points, sv, io, path
 

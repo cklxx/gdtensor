@@ -22,6 +22,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ._strided import Box, normalized_shape
 from .builder_mixin import field_hash, make_builder_mixin
 from .mesh import mesh_coords, resolve_compute_mesh, resolve_storage_mesh
 from .result import Fail, catch, invalid, not_found
@@ -79,11 +80,15 @@ class GlobalTensorMeta(GlobalTensorMetaBuilderMixin):
 
 
 def numel_of(meta: GlobalTensorMeta) -> int:
-    return int(math.prod(meta.global_shape))
+    return math.prod(normalized_shape(meta.global_shape))
+
+
+def itemsize_of(meta) -> int:
+    return int(meta.itemsize)
 
 
 def nbytes_of(meta: GlobalTensorMeta) -> int:
-    return numel_of(meta) * meta.itemsize
+    return numel_of(meta) * itemsize_of(meta)
 
 
 # ---------------------------------------------------------------- B.2.3.5 / B.2.3.4
@@ -335,6 +340,8 @@ def box_to_intervals(
     shape: Sequence[int], lo: Sequence[int], hi: Sequence[int]
 ) -> np.ndarray:
     """Flat row-major element intervals covered by box [lo, hi)."""
+    shape = normalized_shape(shape)
+    lo, hi = tuple(map(int, lo)), tuple(map(int, hi))
     nd = len(shape)
     if nd == 0:
         return np.array([[0, 1]], dtype=np.int64)
@@ -369,7 +376,15 @@ def _chunk(n: int, parts: int, idx: int) -> Tuple[int, int]:
 def box_of(
     naive: NaiveDTensor, mesh_shape: Tuple[int, ...], coords: Tuple[int, ...]
 ) -> Tuple[List[int], List[int]]:
-    shape = list(naive.global_tensor_meta.global_shape)
+    return _box_of(
+        naive,
+        normalized_shape(naive.global_tensor_meta.global_shape),
+        mesh_shape,
+        coords,
+    )
+
+
+def _box_of(naive, shape, mesh_shape, coords):
     if len(naive.placements) != len(mesh_shape):
         raise invalid(
             "placements",
@@ -386,7 +401,7 @@ def box_of(
             raise invalid(
                 "placements", f"Shard axis {axis} out of range for shape {shape}"
             )
-        start, end = _chunk(hi[axis] - lo[axis], mesh_shape[d], coords[d])
+        start, end = _chunk(hi[axis] - lo[axis], int(mesh_shape[d]), int(coords[d]))
         lo[axis], hi[axis] = lo[axis] + start, lo[axis] + end
     return lo, hi
 
@@ -420,11 +435,12 @@ def owned_box(
 ) -> Optional[Tuple[List[int], List[int]]]:
     """Box [lo, hi) of the naive shape owned by a participant, or None."""
     naive = naive_of(nd)
+    shape = normalized_shape(naive.global_tensor_meta.global_shape)
     cells = resolve_mesh(nd, side)
     coords = mesh_coords(cells, participant)
     if coords is None:
         return None
-    return box_of(naive, cells.shape, coords)
+    return _box_of(naive, shape, cells.shape, coords)
 
 
 def owned_intervals(nd: NamedDTensor, side: str, participant: int) -> np.ndarray:
@@ -435,9 +451,20 @@ def owned_intervals(nd: NamedDTensor, side: str, participant: int) -> np.ndarray
     return box_to_intervals(naive_of(nd).global_tensor_meta.global_shape, *box)
 
 
+def owned_geometry(nd: NamedDTensor, side: str, participant: int) -> Optional[Box]:
+    bounds = owned_box(nd, side, participant)
+    if bounds is None:
+        return None
+    lo, hi = bounds
+    return Box(
+        tuple(naive_of(nd).global_tensor_meta.global_shape), tuple(lo), tuple(hi)
+    )
+
+
 def storage_columns(nd):
     """Nonempty storage ownership and whether different slots can overlap."""
     naive = naive_of(nd)
+    tensor_shape = normalized_shape(naive.global_tensor_meta.global_shape)
     cells = resolve_mesh(nd, "storage")
     positions = {}
     for index, value in enumerate(cells.flat):
@@ -456,11 +483,10 @@ def storage_columns(nd):
             if cells.ndim == 1
             else tuple(map(int, np.unravel_index(index, cells.shape)))
         )
-        iv = box_to_intervals(
-            naive.global_tensor_meta.global_shape, *box_of(naive, cells.shape, coords)
-        )
-        if iv_total(iv) > 0:
-            out[rank] = iv
+        lo, hi = _box_of(naive, tensor_shape, cells.shape, coords)
+        box = Box(tensor_shape, tuple(lo), tuple(hi))
+        if box.numel > 0:
+            out[rank] = box
     disjoint = len(out) <= 1 or all(
         size == 1 or type(p) is Shard for p, size in zip(naive.placements, cells.shape)
     )

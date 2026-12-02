@@ -34,7 +34,7 @@ from gdtensor.builder import (
 from gdtensor.builder import Ok
 from gdtensor.session import StorageLoadSession, StorageSaveSession
 
-from ._geometry import iv_total
+from ._geometry import itemsize_of, nonempty_columns, numel_of, tensor_shape
 from ._layout import PayloadIndex
 from ._result import catch, invalid, io_error, not_found
 
@@ -115,10 +115,8 @@ def _stage_for(root: str) -> _Stage:
         return stage
 
 
-def _slot_raw_bytes(nd, rank, intervals, stage: _Stage, on_disk: bool) -> bytes:
+def _slot_raw_bytes(nd, rank, stage: _Stage, on_disk: bool) -> bytes:
     """Raw element bytes of one rank's slot, in slot order."""
-    from ._geometry import nonempty_columns  # noqa: F401  (kept for symmetry)
-
     pos = TensorComponentPos(nd.global_tensor_id, rank)
     if on_disk:
         path = stage.path(pos)
@@ -139,16 +137,15 @@ def _assemble_tensor(nd, stage: _Stage, on_disk: bool):
     never widened through float32). Verifies every expected slot is present and
     byte-complete and that every element of the global tensor was staged.
     """
-    from ._geometry import nonempty_columns
-
     meta = global_tensor_meta_of(nd)
-    n = int(np.prod(meta.global_shape))
-    itemsize = meta.itemsize
+    n = numel_of(meta)
+    itemsize = itemsize_of(meta)
     raw = bytearray(n * itemsize)
     filled = np.zeros(n, dtype=bool)
-    for rank, intervals in nonempty_columns(nd).items():
-        chunk = _slot_raw_bytes(nd, rank, intervals, stage, on_disk)
-        expect = iv_total(intervals) * itemsize
+    for rank, owned in nonempty_columns(nd).items():
+        chunk = _slot_raw_bytes(nd, rank, stage, on_disk)
+        intervals = owned.intervals
+        expect = owned.numel * itemsize
         if len(chunk) != expect:
             raise io_error(
                 "read",
@@ -170,8 +167,8 @@ def _assemble_tensor(nd, stage: _Stage, on_disk: bool):
 def _torch_from_raw(raw: bytes, meta):
     import torch
 
-    shape = tuple(meta.global_shape)
-    if int(np.prod(shape)) == 0:
+    shape = tensor_shape(meta)
+    if 0 in shape:
         return torch.empty(shape, dtype=_torch_dtype(meta))
     arr = np.frombuffer(raw, dtype=np.uint8).copy()
     flat = torch.from_numpy(arr)
@@ -193,7 +190,7 @@ def _real_dcp_save(
 def _empty_torch_tensor(meta):
     import torch
 
-    return torch.empty(tuple(meta.global_shape), dtype=_torch_dtype(meta))
+    return torch.empty(tensor_shape(meta), dtype=_torch_dtype(meta))
 
 
 def _real_dcp_load(table: DTensorTable, root: str) -> Dict[str, object]:
@@ -632,7 +629,7 @@ class DcpLoadSession(StorageLoadSession):
         nd = next(
             n for n in self.table.named_d_tensors if n.global_tensor_id == pos.tensor_id
         )
-        gshape = tuple(x for x in global_tensor_meta_of(nd).global_shape)
+        gshape = tensor_shape(global_tensor_meta_of(nd))
         # Map the slot's OWNED global elements to this chunk's packed order. Only
         # a single contiguous packed run is representable by one pread base; a
         # strided/non-contiguous slot (e.g. an inner-axis column shard inside a

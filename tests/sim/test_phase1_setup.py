@@ -58,7 +58,9 @@ def test_nonempty_columns_resolve_one_mesh_and_match_per_rank_geometry(
     monkeypatch.setattr(_geometry, "_mesh", counted)
     columns = _geometry.nonempty_columns(nd)
     assert list(columns) == list(expected)
-    assert {rank: iv.tolist() for rank, iv in columns.items()} == expected
+    assert {
+        rank: owned.intervals.tolist() for rank, owned in columns.items()
+    } == expected
     assert len(calls) == 1
 
 

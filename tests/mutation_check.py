@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # NOTE: this is a deliberate freeze guard for the current review, not a source
 # contract. Any intentional future edit to gdtensor/internal/api.py must bump this
 # constant in lockstep (two-place maintenance) -- otherwise the harness fails.
-FROZEN_API_SHA256 = "8073f8c01a638a8304202203cca8a6a6076124dfe48999c76457c017f04dae35"
+FROZEN_API_SHA256 = "8f93142aac533315db54b922ce7b20484232bb08024fe341f4a0bf0e95058d61"
 
 
 def _production_manifest(root=ROOT):
@@ -72,8 +72,8 @@ MUTATIONS = [
     ),
     (
         "gdtensor/internal/api.py",
-        '_copy(plan, _session_view(storage_view, session), compute_view)\n    except BaseException:\n        _cleanup(session, "finish")\n        raise',
-        "_copy(plan, _session_view(storage_view, session), compute_view)\n    except BaseException:\n        raise",
+        '_copy_compact(\n            plan, _session_view(storage_view, session), compute_view, saving=False\n        )\n    except BaseException:\n        _cleanup(session, "finish")\n        raise',
+        "_copy_compact(\n            plan, _session_view(storage_view, session), compute_view, saving=False\n        )\n    except BaseException:\n        raise",
         "tests/io/test_io_contract.py::test_io_failure_closes_sessions",
         "notorch",
     ),
@@ -102,7 +102,14 @@ MUTATIONS = [
         "gdtensor/internal/plan.py",
         "RangeFromComputeView(tid, int(a) * isz, int(b - a) * isz)",
         "RangeFromComputeView(tid, (int(a) + 256) * isz, int(b - a) * isz)",
-        "tests/demo/test_walkthrough.py::test_small_arange_crc_and_elastic_load",
+        "tests/io/test_plan_behavior.py::test_public_io_plans_discontiguous_bytes_and_empty_ranks",
+        "notorch",
+    ),
+    (
+        "gdtensor/internal/_strided.py",
+        "Tile(global_base, width, counts, global_strides[:axis])",
+        "Tile(global_base + itemsize, width, counts, global_strides[:axis])",
+        "tests/io/test_plan_behavior.py::test_packed_storage_offsets_differ_from_global_offsets",
         "notorch",
     ),
     (
@@ -192,7 +199,7 @@ MUTATIONS = [
         "gdtensor/internal/plan.py",
         "RangeFromStorageView(path, cpo + int(l) * isz, int(b - a) * isz)",
         "RangeFromStorageView(path, cpo + int(a) * isz, int(b - a) * isz)",
-        "tests/io/test_plan_behavior.py::test_packed_storage_offsets_differ_from_global_offsets",
+        "tests/io/test_plan_behavior.py::test_public_io_plans_discontiguous_bytes_and_empty_ranks",
         "notorch",
     ),
     (
@@ -720,8 +727,8 @@ MUTATIONS = [
     ),
     (
         "gdtensor_conn/access.py",
-        "        if ensure is not None:\n            ensure(global_range.file_path)",
-        "        if False and ensure is not None:\n            ensure(global_range.file_path)",
+        "        if ensure is not None:\n            ensure(path)",
+        "        if False and ensure is not None:\n            ensure(path)",
         "tests/io/test_write_chain_lifecycle.py::test_sdk_delayed_leader_cross_rank_staging_notorch",
         "notorch",
     ),
