@@ -7,6 +7,7 @@ import inspect
 import re
 import types
 from pathlib import Path
+from typing import TypeAliasType
 
 import pytest
 
@@ -162,8 +163,8 @@ def test_products_mixins_and_factories(name, fields):
         ("gdtensor.reset_d_tensor", ["gd_tensor", "d_tensor"]),
         ("gdtensor.io.rank_save", ["rank", "compute_view", "storage_view"]),
         ("gdtensor.io.rank_load", ["rank", "compute_view", "storage_view"]),
-        ("gdtensor.io.chain_load", ["rank", "rw_chain"]),
-        ("gdtensor.io.chain_save", ["rank", "rw_chain"]),
+        ("gdtensor.io.chain_load", ["rank", "read_chain"]),
+        ("gdtensor.io.chain_save", ["rank", "write_chain"]),
         (
             "gdtensor.io.chain_stat_mem_overhead",
             ["rw_chain"],
@@ -216,7 +217,13 @@ def test_internal_plan_and_check_declarations_match_design_without_importing_the
                 node.name: node
                 for node in tree.body
                 if isinstance(node, ast.FunctionDef)
-                and node.name.startswith(("d_tensors_view_rank_plan_", "check_"))
+                and (
+                    (
+                        node.name.startswith("d_tensors_view_rank_")
+                        and node.name.endswith("_plan")
+                    )
+                    or node.name.startswith("check_")
+                )
             }
         )
     assert len(expected) == 11 and functions.keys() == expected.keys()
@@ -253,10 +260,17 @@ def test_type_aliases_and_namespace_separation():
         "StorageMesh",
         "ContentSlotsMesh",
         "CacheMesh",
-        "DTensorsRWChain",
-        "ConcreteDTensorsRWChain",
     ):
         assert isinstance(getattr(builder, name), types.UnionType)
+        assert not hasattr(builder, name + "BuilderMixin")
+    for name in (
+        "DTensorsCopyChain",
+        "ConcreteDTensorsCopyChain",
+        "DTensorsReadChain",
+        "DTensorsWriteChain",
+        "DTensorsRWChain",
+    ):
+        assert isinstance(getattr(builder, name), TypeAliasType)
         assert not hasattr(builder, name + "BuilderMixin")
     assert isinstance(gdtensor.Error, types.UnionType)
     assert not hasattr(builder, "Error")

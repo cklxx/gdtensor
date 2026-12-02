@@ -10,7 +10,7 @@ import multiprocessing as mp
 import os
 import threading
 import time
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import numpy as np
 import pytest
@@ -113,9 +113,9 @@ def _build(layers, size=16, world=8, k=2, steps=1, width=1, bandwidth=0.0):
         num_ranks_per_node=k,
     )
     if len(views) == 1:
-        chain = gb.OneLayerCachedDTensorsRWChain(cache=views[0], **common)
+        chain = gb.OneLayerCachedDTensorsCopyChain(cache=views[0], **common)
     else:
-        chain = gb.TwoLayerCachedDTensorsRWChain(
+        chain = gb.TwoLayerCachedDTensorsCopyChain(
             first_cache=views[0], second_cache=views[1], **common
         )
     return chain, cluster, caches, dst
@@ -317,7 +317,7 @@ def _death_load(rank, buffers, lock, entered, release, ready, pipe):
     caches[0].namespace = "colocated-shared-cache"
     caches[0].mem[(0, "w")] = tuple(np.frombuffer(b, np.uint8) for b in buffers)
     caches[0].lock = lock
-    src = cast(gb.StorageDTensorsView, chain.src)
+    src = chain.src
     read = src.data_accessor.read_to_buffer
 
     def gated_read(rng, callback):

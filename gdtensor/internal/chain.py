@@ -1,21 +1,23 @@
-"""Unified RW chains (design B.1.1, B.3.2), CopyPlanChain, plans, and stats.
+"""Parameterized copy chains (design B.1.1, B.3.2), CopyPlanChain, plans, and stats.
 
-One ``DTensorsRWChain`` expresses either direction between storage and compute
-through zero to two node-local ``CacheDTensorsView`` layers in data-flow order:
-* Read  (Load): ``Storage -> first_cache -> second_cache -> Compute``
-* Write (Save): ``Compute -> first_cache -> second_cache -> Storage``
+``DTensorsCopyChain[S, T]`` expresses zero to two node-local ``CacheDTensorsView``
+layers uniformly along a single ``S -> T`` endpoint direction:
+
+* ``DTensorsReadChain``  (Load):  ``StorageDTensorsView -> ...caches... -> ComputeDTensorsView``
+* ``DTensorsWriteChain`` (Save):  ``ComputeDTensorsView -> ...caches... -> StorageDTensorsView``
+* ``DTensorsRWChain``:            ``DTensorsWriteChain | DTensorsReadChain``
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import numbers
-from typing import List, cast
+from typing import Any, List, Tuple, cast
 
 from .builder_mixin import field_hash, make_builder_mixin
 from .plan import (
-    d_tensors_view_rank_plan_load,
-    d_tensors_view_rank_plan_save,
+    d_tensors_view_rank_load_plan,
+    d_tensors_view_rank_save_plan,
     validate_rank_load,
     validate_rank_save,
 )
@@ -23,17 +25,23 @@ from .products import Ok
 from .propagation import build_chain_plan, plan_mem, plan_traffic, rank_copy_plans
 from .ranges import CopyPlan
 from .result import catch, invalid, must_ok
+from .views import (
+    CacheDTensorsView,
+    ComputeDTensorsView,
+    DTensorsView,
+    StorageDTensorsView,
+)
 from ..chain_types import Result
 
 
-# ------------------------------------------------------------------ RW types
+# ------------------------------------------------------------------ CopyChain types
 
 
-DirectDTensorsRWChainBuilderMixin = make_builder_mixin(
-    "DirectDTensorsRWChain", [("src", "oneof"), ("dst", "oneof")]
+DirectDTensorsCopyChainBuilderMixin = make_builder_mixin(
+    "DirectDTensorsCopyChain", [("src", "oneof"), ("dst", "oneof")]
 )
-OneLayerCachedDTensorsRWChainBuilderMixin = make_builder_mixin(
-    "OneLayerCachedDTensorsRWChain",
+OneLayerCachedDTensorsCopyChainBuilderMixin = make_builder_mixin(
+    "OneLayerCachedDTensorsCopyChain",
     [
         ("src", "oneof"),
         ("cache", "object"),
@@ -41,8 +49,8 @@ OneLayerCachedDTensorsRWChainBuilderMixin = make_builder_mixin(
         ("num_ranks_per_node", "scalar"),
     ],
 )
-TwoLayerCachedDTensorsRWChainBuilderMixin = make_builder_mixin(
-    "TwoLayerCachedDTensorsRWChain",
+TwoLayerCachedDTensorsCopyChainBuilderMixin = make_builder_mixin(
+    "TwoLayerCachedDTensorsCopyChain",
     [
         ("src", "oneof"),
         ("first_cache", "object"),
@@ -51,19 +59,19 @@ TwoLayerCachedDTensorsRWChainBuilderMixin = make_builder_mixin(
         ("num_ranks_per_node", "scalar"),
     ],
 )
-DisjointTensorIdsAndRWChainBuilderMixin = make_builder_mixin(
-    "DisjointTensorIdsAndRWChain", [("tensor_ids", "list"), ("rw_chain", "object")]
+DisjointTensorIdsAndCopyChainBuilderMixin = make_builder_mixin(
+    "DisjointTensorIdsAndCopyChain", [("tensor_ids", "list"), ("copy_chain", "object")]
 )
-MixedDTensorsRWChainBuilderMixin = make_builder_mixin(
-    "MixedDTensorsRWChain",
-    [("disjoint_tensor_ids_and_rw_chain_list", "list")],
+MixedDTensorsCopyChainBuilderMixin = make_builder_mixin(
+    "MixedDTensorsCopyChain",
+    [("disjoint_tensor_ids_and_copy_chain_list", "list")],
 )
 
 
 @dataclass(eq=True)
-class DirectDTensorsRWChain(DirectDTensorsRWChainBuilderMixin):
-    src: object = None
-    dst: object = None
+class DirectDTensorsCopyChain[S, T](DirectDTensorsCopyChainBuilderMixin):
+    src: S = cast(Any, None)
+    dst: T = cast(Any, None)
     __hash__ = field_hash
 
     def check_constraints(self):
@@ -73,10 +81,12 @@ class DirectDTensorsRWChain(DirectDTensorsRWChainBuilderMixin):
 
 
 @dataclass(eq=True)
-class OneLayerCachedDTensorsRWChain(OneLayerCachedDTensorsRWChainBuilderMixin):
-    src: object = None
-    cache: object = None
-    dst: object = None
+class OneLayerCachedDTensorsCopyChain[S, T](
+    OneLayerCachedDTensorsCopyChainBuilderMixin
+):
+    src: S = cast(Any, None)
+    cache: CacheDTensorsView = cast(Any, None)
+    dst: T = cast(Any, None)
     num_ranks_per_node: int = 1
     __hash__ = field_hash
 
@@ -87,11 +97,13 @@ class OneLayerCachedDTensorsRWChain(OneLayerCachedDTensorsRWChainBuilderMixin):
 
 
 @dataclass(eq=True)
-class TwoLayerCachedDTensorsRWChain(TwoLayerCachedDTensorsRWChainBuilderMixin):
-    src: object = None
-    first_cache: object = None
-    second_cache: object = None
-    dst: object = None
+class TwoLayerCachedDTensorsCopyChain[S, T](
+    TwoLayerCachedDTensorsCopyChainBuilderMixin
+):
+    src: S = cast(Any, None)
+    first_cache: CacheDTensorsView = cast(Any, None)
+    second_cache: CacheDTensorsView = cast(Any, None)
+    dst: T = cast(Any, None)
     num_ranks_per_node: int = 1
     __hash__ = field_hash
 
@@ -101,17 +113,17 @@ class TwoLayerCachedDTensorsRWChain(TwoLayerCachedDTensorsRWChainBuilderMixin):
         return check_constraints(self)
 
 
-ConcreteDTensorsRWChain = (
-    DirectDTensorsRWChain
-    | OneLayerCachedDTensorsRWChain
-    | TwoLayerCachedDTensorsRWChain
+type ConcreteDTensorsCopyChain[S, T] = (
+    DirectDTensorsCopyChain[S, T]
+    | OneLayerCachedDTensorsCopyChain[S, T]
+    | TwoLayerCachedDTensorsCopyChain[S, T]
 )
 
 
 @dataclass(eq=True)
-class DisjointTensorIdsAndRWChain(DisjointTensorIdsAndRWChainBuilderMixin):
-    tensor_ids: List[str]
-    rw_chain: object = None
+class DisjointTensorIdsAndCopyChain[S, T](DisjointTensorIdsAndCopyChainBuilderMixin):
+    tensor_ids: List[str] = field(default_factory=list)
+    copy_chain: ConcreteDTensorsCopyChain[S, T] = cast(Any, None)
     __hash__ = field_hash
 
     def check_constraints(self):
@@ -121,8 +133,10 @@ class DisjointTensorIdsAndRWChain(DisjointTensorIdsAndRWChainBuilderMixin):
 
 
 @dataclass(eq=True)
-class MixedDTensorsRWChain(MixedDTensorsRWChainBuilderMixin):
-    disjoint_tensor_ids_and_rw_chain_list: List[DisjointTensorIdsAndRWChain]
+class MixedDTensorsCopyChain[S, T](MixedDTensorsCopyChainBuilderMixin):
+    disjoint_tensor_ids_and_copy_chain_list: List[
+        DisjointTensorIdsAndCopyChain[S, T]
+    ] = field(default_factory=list)
     __hash__ = field_hash
 
     def check_constraints(self):
@@ -131,12 +145,15 @@ class MixedDTensorsRWChain(MixedDTensorsRWChainBuilderMixin):
         return check_constraints(self)
 
 
-DTensorsRWChain = (
-    DirectDTensorsRWChain
-    | OneLayerCachedDTensorsRWChain
-    | TwoLayerCachedDTensorsRWChain
-    | MixedDTensorsRWChain
+type DTensorsCopyChain[S, T] = (
+    DirectDTensorsCopyChain[S, T]
+    | OneLayerCachedDTensorsCopyChain[S, T]
+    | TwoLayerCachedDTensorsCopyChain[S, T]
+    | MixedDTensorsCopyChain[S, T]
 )
+type DTensorsWriteChain = DTensorsCopyChain[ComputeDTensorsView, StorageDTensorsView]
+type DTensorsReadChain = DTensorsCopyChain[StorageDTensorsView, ComputeDTensorsView]
+type DTensorsRWChain = DTensorsWriteChain | DTensorsReadChain
 
 
 # --------------------------------------------------------------- plan chain
@@ -195,11 +212,11 @@ CopyPlanChain = (
 
 
 _CONCRETE_CHAIN_TYPES = (
-    DirectDTensorsRWChain,
-    OneLayerCachedDTensorsRWChain,
-    TwoLayerCachedDTensorsRWChain,
+    DirectDTensorsCopyChain,
+    OneLayerCachedDTensorsCopyChain,
+    TwoLayerCachedDTensorsCopyChain,
 )
-_RW_CHAIN_TYPES = _CONCRETE_CHAIN_TYPES + (MixedDTensorsRWChain,)
+_RW_CHAIN_TYPES = _CONCRETE_CHAIN_TYPES + (MixedDTensorsCopyChain,)
 
 
 def is_rw_chain(chain: object) -> bool:
@@ -208,8 +225,6 @@ def is_rw_chain(chain: object) -> bool:
 
 def concrete_direction(chain: object) -> str | None:
     """Return 'read', 'write', or None from endpoint view types."""
-    from .views import ComputeDTensorsView, StorageDTensorsView
-
     st = type(getattr(chain, "src", None))
     dt = type(getattr(chain, "dst", None))
     if st is StorageDTensorsView and dt is ComputeDTensorsView:
@@ -230,13 +245,13 @@ def chain_direction(rw_chain: object) -> str | None:
                 "endpoints must connect StorageDTensorsView and ComputeDTensorsView",
             )
         return d
-    if t is MixedDTensorsRWChain:
+    if t is MixedDTensorsCopyChain:
         segs = cast(
-            MixedDTensorsRWChain, rw_chain
-        ).disjoint_tensor_ids_and_rw_chain_list
+            MixedDTensorsCopyChain[Any, Any], rw_chain
+        ).disjoint_tensor_ids_and_copy_chain_list
         if not segs:
             return None
-        dirs = {chain_direction(seg.rw_chain) for seg in segs}
+        dirs = {chain_direction(seg.copy_chain) for seg in segs}
         if len(dirs) != 1:
             raise invalid("rw_chain", "mixed segments have inconsistent directions")
         return dirs.pop()
@@ -249,7 +264,7 @@ def _require_direction(rw_chain: object, expected: str) -> str | None:
     d = chain_direction(rw_chain)
     if d is not None and d != expected:
         raise invalid(
-            "rw_chain", f"expected {expected}-direction DTensorsRWChain, got {d}"
+            "rw_chain", f"expected {expected}-direction DTensorsCopyChain, got {d}"
         )
     return d
 
@@ -268,67 +283,73 @@ def get_tensor_ids_of_rw_chain(rw_chain: DTensorsRWChain) -> List[str]:
     t = type(rw_chain)
     if t in _CONCRETE_CHAIN_TYPES:
         return _concrete_tensor_ids(rw_chain)
-    if t is MixedDTensorsRWChain:
+    if t is MixedDTensorsCopyChain:
         ids: List[str] = []
         for seg in cast(
-            MixedDTensorsRWChain, rw_chain
-        ).disjoint_tensor_ids_and_rw_chain_list:
-            ids.extend(get_tensor_ids_of_rw_chain(cast(DTensorsRWChain, seg.rw_chain)))
+            MixedDTensorsCopyChain[Any, Any], rw_chain
+        ).disjoint_tensor_ids_and_copy_chain_list:
+            ids.extend(
+                get_tensor_ids_of_rw_chain(cast(DTensorsRWChain, seg.copy_chain))
+            )
         return ids
     raise invalid("rw_chain", f"unknown chain type {t.__name__}")
 
 
-def legs_of(rw_chain: DTensorsRWChain):
-    """(src, dst) view pairs per leg, data-flow order; Mixed flattened."""
+def stages_of(rw_chain: DTensorsRWChain) -> List[Tuple[DTensorsView, DTensorsView]]:
+    """(src, dst) view pairs per transfer stage in data-flow order; Mixed flattened."""
     t = type(rw_chain)
-    if t is DirectDTensorsRWChain:
-        c = cast(DirectDTensorsRWChain, rw_chain)
+    if t is DirectDTensorsCopyChain:
+        c = cast(DirectDTensorsCopyChain[Any, Any], rw_chain)
         return [(c.src, c.dst)]
-    if t is OneLayerCachedDTensorsRWChain:
-        c = cast(OneLayerCachedDTensorsRWChain, rw_chain)
+    if t is OneLayerCachedDTensorsCopyChain:
+        c = cast(OneLayerCachedDTensorsCopyChain[Any, Any], rw_chain)
         return [(c.src, c.cache), (c.cache, c.dst)]
-    if t is TwoLayerCachedDTensorsRWChain:
-        c = cast(TwoLayerCachedDTensorsRWChain, rw_chain)
+    if t is TwoLayerCachedDTensorsCopyChain:
+        c = cast(TwoLayerCachedDTensorsCopyChain[Any, Any], rw_chain)
         return [
             (c.src, c.first_cache),
             (c.first_cache, c.second_cache),
             (c.second_cache, c.dst),
         ]
-    if t is MixedDTensorsRWChain:
-        c = cast(MixedDTensorsRWChain, rw_chain)
-        legs = []
-        for seg in c.disjoint_tensor_ids_and_rw_chain_list:
-            legs.extend(legs_of(cast(DTensorsRWChain, seg.rw_chain)))
-        return legs
+    if t is MixedDTensorsCopyChain:
+        c = cast(MixedDTensorsCopyChain[Any, Any], rw_chain)
+        stages: List[Tuple[DTensorsView, DTensorsView]] = []
+        for seg in c.disjoint_tensor_ids_and_copy_chain_list:
+            stages.extend(stages_of(cast(DTensorsRWChain, seg.copy_chain)))
+        return stages
     raise invalid("rw_chain", f"unknown chain type {t.__name__}")
 
 
 def concrete_chains(rw_chain: DTensorsRWChain) -> list:
-    """Concrete RW chains in execution order; Mixed is flattened."""
+    """Concrete copy chains in execution order; Mixed is flattened."""
     t = type(rw_chain)
     if t in _CONCRETE_CHAIN_TYPES:
         return [rw_chain]
-    if t is MixedDTensorsRWChain:
+    if t is MixedDTensorsCopyChain:
         return [
-            seg.rw_chain
+            seg.copy_chain
             for seg in cast(
-                MixedDTensorsRWChain, rw_chain
-            ).disjoint_tensor_ids_and_rw_chain_list
+                MixedDTensorsCopyChain[Any, Any], rw_chain
+            ).disjoint_tensor_ids_and_copy_chain_list
         ]
     raise invalid("rw_chain", f"unknown chain type {t.__name__}")
 
 
-def rank_direct_plan(rank: int, chain: DirectDTensorsRWChain) -> CopyPlan:
-    """The storage -> compute plan of a direct read RW chain, validated per rank."""
-    plan = must_ok(d_tensors_view_rank_plan_load(rank, chain.dst, chain.src))
+def rank_direct_plan(
+    rank: int, chain: DirectDTensorsCopyChain[StorageDTensorsView, ComputeDTensorsView]
+) -> CopyPlan:
+    """The storage -> compute plan of a direct read chain, validated per rank."""
+    plan = must_ok(d_tensors_view_rank_load_plan(rank, chain.dst, chain.src))
     assert isinstance(plan, list)
     validate_rank_load(rank, chain.dst, chain.src, plan)
     return plan
 
 
-def rank_direct_write_plan(rank: int, chain: DirectDTensorsRWChain) -> CopyPlan:
-    """The compute -> storage plan of a direct write RW chain, validated per rank."""
-    plan = must_ok(d_tensors_view_rank_plan_save(rank, chain.src, chain.dst))
+def rank_direct_write_plan(
+    rank: int, chain: DirectDTensorsCopyChain[ComputeDTensorsView, StorageDTensorsView]
+) -> CopyPlan:
+    """The compute -> storage plan of a direct write chain, validated per rank."""
+    plan = must_ok(d_tensors_view_rank_save_plan(rank, chain.src, chain.dst))
     assert isinstance(plan, list)
     validate_rank_save(rank, chain.src, chain.dst, plan)
     return plan
@@ -348,63 +369,65 @@ def validate_rank(rank: int) -> int:
 
 
 @catch
-def d_tensors_view_rank_plan_chain_load(
-    rank: int, rw_chain: DTensorsRWChain
+def d_tensors_view_rank_chain_load_plan(
+    rank: int, read_chain: DTensorsReadChain
 ) -> Result[CopyPlanChain]:
     from .plan import _check_same_tensors
 
-    _require_direction(rw_chain, "read")
-    for src, dst in legs_of(rw_chain):
+    _require_direction(read_chain, "read")
+    for src, dst in stages_of(read_chain):
         _check_same_tensors(src, dst)
-    if type(rw_chain) is MixedDTensorsRWChain:
+    if type(read_chain) is MixedDTensorsCopyChain:
         return Ok(
             MixedCopyPlanChain(
                 [
                     DisjointTensorIdsAndCopyPlanChain(
-                        list(seg.tensor_ids), _plan_concrete_read(rank, seg.rw_chain)
+                        list(seg.tensor_ids),
+                        _plan_concrete_read(rank, seg.copy_chain),
                     )
-                    for seg in rw_chain.disjoint_tensor_ids_and_rw_chain_list
+                    for seg in read_chain.disjoint_tensor_ids_and_copy_chain_list
                 ]
             )
         )
-    concrete_chains(rw_chain)
-    return Ok(_plan_concrete_read(rank, rw_chain))
+    concrete_chains(read_chain)
+    return Ok(_plan_concrete_read(rank, read_chain))
 
 
 def _plan_concrete_read(rank: int, chain) -> ConcreteCopyPlanChain:
     """Per-rank read copy plans derived from the node-level propagation plan."""
-    if type(chain) is DirectDTensorsRWChain:
+    if type(chain) is DirectDTensorsCopyChain:
         return DirectCopyPlanChain(rank_direct_plan(rank, chain))
-    legs = rank_copy_plans(build_chain_plan(chain), rank)
-    if type(chain) is OneLayerCachedDTensorsRWChain:
-        return OneLayerCachedCopyPlanChain(legs[0], legs[1])
-    return TwoLayerCachedCopyPlanChain(legs[0], legs[1], legs[2])
+    stages = rank_copy_plans(build_chain_plan(chain), rank)
+    if type(chain) is OneLayerCachedDTensorsCopyChain:
+        return OneLayerCachedCopyPlanChain(stages[0], stages[1])
+    return TwoLayerCachedCopyPlanChain(stages[0], stages[1], stages[2])
 
 
 @catch
-def d_tensors_view_rank_plan_chain_save(
-    rank: int, rw_chain: DTensorsRWChain
+def d_tensors_view_rank_chain_save_plan(
+    rank: int, write_chain: DTensorsWriteChain
 ) -> Result[CopyPlanChain]:
     from .plan import _check_same_tensors
 
-    _require_direction(rw_chain, "write")
-    must_ok(rw_chain.check_constraints())
-    for src, dst in legs_of(rw_chain):
+    _require_direction(write_chain, "write")
+    must_ok(write_chain.check_constraints())
+    for src, dst in stages_of(write_chain):
         _check_same_tensors(src, dst)
     rank = validate_rank(rank)
-    if type(rw_chain) is MixedDTensorsRWChain:
+    if type(write_chain) is MixedDTensorsCopyChain:
         return Ok(
             MixedCopyPlanChain(
                 [
                     DisjointTensorIdsAndCopyPlanChain(
-                        list(seg.tensor_ids), _plan_concrete_write(rank, seg.rw_chain)
+                        list(seg.tensor_ids),
+                        _plan_concrete_write(rank, seg.copy_chain),
                     )
-                    for seg in rw_chain.disjoint_tensor_ids_and_rw_chain_list
+                    for seg in write_chain.disjoint_tensor_ids_and_copy_chain_list
                 ]
             )
         )
-    concrete_chains(rw_chain)
-    return Ok(_plan_concrete_write(rank, rw_chain))
+    concrete_chains(write_chain)
+    return Ok(_plan_concrete_write(rank, write_chain))
 
 
 def _plan_concrete_write(rank: int, chain) -> ConcreteCopyPlanChain:
@@ -412,12 +435,12 @@ def _plan_concrete_write(rank: int, chain) -> ConcreteCopyPlanChain:
     from .write_propagation import build_write_chain_plan, rank_write_copy_plans
 
     rank = validate_rank(rank)
-    if type(chain) is DirectDTensorsRWChain:
+    if type(chain) is DirectDTensorsCopyChain:
         return DirectCopyPlanChain(rank_direct_write_plan(rank, chain))
-    legs = rank_write_copy_plans(build_write_chain_plan(chain), rank)
-    if type(chain) is OneLayerCachedDTensorsRWChain:
-        return OneLayerCachedCopyPlanChain(legs[0], legs[1])
-    return TwoLayerCachedCopyPlanChain(legs[0], legs[1], legs[2])
+    stages = rank_write_copy_plans(build_write_chain_plan(chain), rank)
+    if type(chain) is OneLayerCachedDTensorsCopyChain:
+        return OneLayerCachedCopyPlanChain(stages[0], stages[1])
+    return TwoLayerCachedCopyPlanChain(stages[0], stages[1], stages[2])
 
 
 # ------------------------------------------------------------------ B.1.6
@@ -430,7 +453,7 @@ def _per_node(acc: dict) -> List[int]:
 
 def _cached(rw_chain: DTensorsRWChain) -> list:
     return [
-        c for c in concrete_chains(rw_chain) if type(c) is not DirectDTensorsRWChain
+        c for c in concrete_chains(rw_chain) if type(c) is not DirectDTensorsCopyChain
     ]
 
 

@@ -40,12 +40,13 @@ from .api import (
     fcntl,
 )
 from .chain import (
-    DirectDTensorsRWChain,
+    DTensorsWriteChain,
+    DirectDTensorsCopyChain,
     concrete_chains,
     concrete_direction,
     is_rw_chain,
-    legs_of,
     rank_direct_write_plan,
+    stages_of,
     validate_rank,
 )
 from .dtensor import metadata_only_table
@@ -1191,8 +1192,8 @@ def _enqueue_targets(
         queue.append(pair)
 
 
-def _validate_concrete_write_legs(chain) -> None:
-    for src, dst in legs_of(chain):
+def _validate_concrete_write_stages(chain) -> None:
+    for src, dst in stages_of(chain):
         _check_same_tensors(src, dst)
 
 
@@ -1238,8 +1239,8 @@ def _run_one_concrete_write(rank: int, chain) -> None:
             "write_chain",
             "chain must connect ComputeDTensorsView to StorageDTensorsView",
         )
-    _validate_concrete_write_legs(chain)
-    if type(chain) is DirectDTensorsRWChain:
+    _validate_concrete_write_stages(chain)
+    if type(chain) is DirectDTensorsCopyChain:
         plan = rank_direct_write_plan(rank, chain)
         _run_save_session(
             chain.dst, rank, "direct", lambda view: _copy(plan, chain.src, view)
@@ -1249,16 +1250,16 @@ def _run_one_concrete_write(rank: int, chain) -> None:
 
 
 @catch
-def d_tensors_view_rank_chain_save(rank: int, rw_chain) -> Result[None]:
-    if not is_rw_chain(rw_chain):
-        raise invalid("rw_chain", f"unknown chain type {type(rw_chain).__name__}")
-    must_ok(rw_chain.check_constraints())
-    for c in concrete_chains(rw_chain):
+def d_tensors_view_rank_chain_save(
+    rank: int, write_chain: DTensorsWriteChain
+) -> Result[None]:
+    if not is_rw_chain(write_chain):
+        raise invalid("write_chain", f"unknown chain type {type(write_chain).__name__}")
+    must_ok(write_chain.check_constraints())
+    for c in concrete_chains(write_chain):
         if concrete_direction(c) != "write":
-            raise invalid(
-                "rw_chain", "chain_save requires a write-direction DTensorsRWChain"
-            )
-    _validate_concrete_write_legs(rw_chain)
+            raise invalid("write_chain", "chain_save requires a DTensorsWriteChain")
+    _validate_concrete_write_stages(write_chain)
     rank = validate_rank(rank)
-    for chain in concrete_chains(rw_chain):
+    for chain in concrete_chains(write_chain):
         _run_one_concrete_write(rank, chain)

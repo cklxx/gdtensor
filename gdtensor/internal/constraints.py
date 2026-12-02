@@ -634,18 +634,20 @@ def _cache_subset(o, cache, dst, num_ranks_per_node: int):
     return None
 
 
-def _mixed_rw_chain(o):
-    from .chain import DisjointTensorIdsAndRWChain, concrete_direction
+def _mixed_copy_chain(o):
+    from .chain import DisjointTensorIdsAndCopyChain, concrete_direction
 
     dirs = set()
-    for seg in o.disjoint_tensor_ids_and_rw_chain_list:
-        if type(seg) is not DisjointTensorIdsAndRWChain:
-            msg = "MixedDTensorsRWChain entries must be DisjointTensorIdsAndRWChain"
+    for seg in o.disjoint_tensor_ids_and_copy_chain_list:
+        if type(seg) is not DisjointTensorIdsAndCopyChain:
+            msg = "MixedDTensorsCopyChain entries must be DisjointTensorIdsAndCopyChain"
             return _err(o, "segment_type", msg)
-        d = concrete_direction(seg.rw_chain)
+        d = concrete_direction(seg.copy_chain)
         if d is not None:
             dirs.add(d)
-    ids = [x for seg in o.disjoint_tensor_ids_and_rw_chain_list for x in seg.tensor_ids]
+    ids = [
+        x for seg in o.disjoint_tensor_ids_and_copy_chain_list for x in seg.tensor_ids
+    ]
     if len(ids) != len(set(ids)):
         return _err(o, "tensor_ids_disjoint", "segment tensor_ids overlap")
     if len(dirs) > 1:
@@ -655,24 +657,26 @@ def _mixed_rw_chain(o):
     return None
 
 
-def _disjoint_rw_chain(o):
+def _disjoint_copy_chain(o):
     from .chain import (
-        DirectDTensorsRWChain,
-        OneLayerCachedDTensorsRWChain,
-        TwoLayerCachedDTensorsRWChain,
+        DirectDTensorsCopyChain,
+        OneLayerCachedDTensorsCopyChain,
+        TwoLayerCachedDTensorsCopyChain,
         get_tensor_ids_of_rw_chain,
     )
 
     concrete = (
-        DirectDTensorsRWChain,
-        OneLayerCachedDTensorsRWChain,
-        TwoLayerCachedDTensorsRWChain,
+        DirectDTensorsCopyChain,
+        OneLayerCachedDTensorsCopyChain,
+        TwoLayerCachedDTensorsCopyChain,
     )
-    if type(o.rw_chain) not in concrete:
+    if type(o.copy_chain) not in concrete:
         return _err(
-            o, "concrete_rw_chain", "rw_chain must be a ConcreteDTensorsRWChain"
+            o,
+            "concrete_copy_chain",
+            "copy_chain must be a ConcreteDTensorsCopyChain",
         )
-    if list(o.tensor_ids) != list(get_tensor_ids_of_rw_chain(o.rw_chain)):
+    if list(o.tensor_ids) != list(get_tensor_ids_of_rw_chain(o.copy_chain)):
         return _err(
             o, "tensor_ids_match_chain", "tensor_ids must equal chain tensor ids"
         )
@@ -681,11 +685,11 @@ def _disjoint_rw_chain(o):
 
 _EXTRA["CacheDTensorsView"] = _cache_view
 _EXTRA["StCacheOuterProductMesh"] = _st_cache_mesh
-_EXTRA["DirectDTensorsRWChain"] = _direct_rw_chain
-_EXTRA["OneLayerCachedDTensorsRWChain"] = _one_layer_rw_chain
-_EXTRA["TwoLayerCachedDTensorsRWChain"] = _two_layer_rw_chain
-_EXTRA["MixedDTensorsRWChain"] = _mixed_rw_chain
-_EXTRA["DisjointTensorIdsAndRWChain"] = _disjoint_rw_chain
+_EXTRA["DirectDTensorsCopyChain"] = _direct_rw_chain
+_EXTRA["OneLayerCachedDTensorsCopyChain"] = _one_layer_rw_chain
+_EXTRA["TwoLayerCachedDTensorsCopyChain"] = _two_layer_rw_chain
+_EXTRA["MixedDTensorsCopyChain"] = _mixed_copy_chain
+_EXTRA["DisjointTensorIdsAndCopyChain"] = _disjoint_copy_chain
 _DATA_TYPES.update(
     {
         "CacheDTensorsView",
@@ -693,10 +697,10 @@ _DATA_TYPES.update(
         "TemporalCacheMesh",
         "SpatioCacheMesh",
         "StCacheOuterProductMesh",
-        "DirectDTensorsRWChain",
-        "OneLayerCachedDTensorsRWChain",
-        "TwoLayerCachedDTensorsRWChain",
-        "MixedDTensorsRWChain",
-        "DisjointTensorIdsAndRWChain",
+        "DirectDTensorsCopyChain",
+        "OneLayerCachedDTensorsCopyChain",
+        "TwoLayerCachedDTensorsCopyChain",
+        "MixedDTensorsCopyChain",
+        "DisjointTensorIdsAndCopyChain",
     }
 )

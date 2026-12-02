@@ -329,7 +329,7 @@ def _check_same_tensors(a, b, a_rows=None, b_rows=None) -> None:
 
 
 @catch
-def d_tensors_view_rank_plan_save(
+def d_tensors_view_rank_save_plan(
     rank: int,
     compute_view: ComputeDTensorsView,
     storage_view: StorageDTensorsView,
@@ -351,7 +351,7 @@ def d_tensors_view_rank_plan_save(
 
 
 @catch
-def d_tensors_view_rank_plan_load(
+def d_tensors_view_rank_load_plan(
     rank: int,
     compute_view: ComputeDTensorsView,
     storage_view: StorageDTensorsView,
@@ -469,7 +469,7 @@ def _plan_compact(rank, compute_view, storage_view, saving):
     s_rows = _tensor_rows(storage_view.d_tensor_table)
     if _needs_intervals(compute_view, storage_view, c_rows, s_rows):
         planner = (
-            d_tensors_view_rank_plan_save if saving else d_tensors_view_rank_plan_load
+            d_tensors_view_rank_save_plan if saving else d_tensors_view_rank_load_plan
         )
         legacy = must_ok(planner(rank, compute_view, storage_view))
         return _CopyPlan(payload_index_of(storage_view), legacy=legacy)

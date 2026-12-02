@@ -446,9 +446,9 @@ def _build(case: dict[str, Any]) -> dict[str, Any]:
         num_ranks_per_node=case["k"],
     )
     chain = (
-        gb.OneLayerCachedDTensorsRWChain(cache=views[0], **common)
+        gb.OneLayerCachedDTensorsCopyChain(cache=views[0], **common)
         if len(views) == 1
-        else gb.TwoLayerCachedDTensorsRWChain(
+        else gb.TwoLayerCachedDTensorsCopyChain(
             first_cache=views[0], second_cache=views[1], **common
         )
     )

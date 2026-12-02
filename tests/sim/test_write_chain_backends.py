@@ -327,7 +327,7 @@ def test_2d_col_sharded_chain_save_coalesces_pwrite_syscalls(
             ct,
             _ClusterRankFabric(cluster, source),
         )
-        chain = gb.OneLayerCachedDTensorsRWChain(
+        chain = gb.OneLayerCachedDTensorsCopyChain(
             src=cv,
             cache=_cache_view_for(ct, cache, steps=1, nodes=[0, 1], width=1),
             dst=cached_sv,
@@ -381,7 +381,7 @@ def test_2d_col_sharded_chain_save_coalesces_pwrite_syscalls(
             ct,
             _ClusterRankFabric(cluster2, source),
         )
-        chain2 = gb.TwoLayerCachedDTensorsRWChain(
+        chain2 = gb.TwoLayerCachedDTensorsCopyChain(
             src=cv2,
             first_cache=_cache_view_for(ct, big_c, steps=1, nodes=[0, 1], width=1),
             second_cache=_cache_view_for(ct, small_c, steps=1, nodes=[0], width=1),
@@ -494,7 +494,7 @@ def _run_delayed_leader_sdk_check(tmp_path: Path) -> None:
     )
     try:
         cv = gb.ComputeDTensorsView(["a"], ct, _ClusterRankFabric(cluster, source))
-        chain = gb.OneLayerCachedDTensorsRWChain(
+        chain = gb.OneLayerCachedDTensorsCopyChain(
             src=cv,
             cache=_cache_view_for(ct, cache, steps=1, nodes=[0], width=1),
             dst=sv_delayed,
@@ -528,13 +528,13 @@ class _ClusterRankFabric(ga.DTensorDataAccessor):
 
 def _make_write_chain(ct, cv, w0, w1, sv, *, layers: int, k: int):
     if layers == 1:
-        return gb.OneLayerCachedDTensorsRWChain(
+        return gb.OneLayerCachedDTensorsCopyChain(
             src=cv,
             cache=_cache_view_for(ct, w0, steps=2, nodes=[0, 1], width=1),
             dst=sv,
             num_ranks_per_node=k,
         )
-    return gb.TwoLayerCachedDTensorsRWChain(
+    return gb.TwoLayerCachedDTensorsCopyChain(
         src=cv,
         first_cache=_cache_view_for(ct, w0, steps=2, nodes=[0, 1], width=1),
         second_cache=_cache_view_for(ct, w1, steps=2, nodes=[0], width=1),
@@ -576,7 +576,7 @@ def _verify_chain_load_roundtrip(
     )
     try:
         if layers == 1:
-            rchain = gb.OneLayerCachedDTensorsRWChain(
+            rchain = gb.OneLayerCachedDTensorsCopyChain(
                 src=reader,
                 cache=_cache_view_for(
                     ct, r0, steps=2, nodes=[0, 1], width=1, spatial_pl=gb.Replicate()
@@ -585,7 +585,7 @@ def _verify_chain_load_roundtrip(
                 num_ranks_per_node=k,
             )
         else:
-            rchain = gb.TwoLayerCachedDTensorsRWChain(
+            rchain = gb.TwoLayerCachedDTensorsCopyChain(
                 src=reader,
                 first_cache=_cache_view_for(
                     ct, r1, steps=2, nodes=[0], width=1, spatial_pl=gb.Replicate()

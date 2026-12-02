@@ -225,7 +225,7 @@ def test_cached_rw_chain_with_live_torch_d_tensor(torch_mesh, tmp_path, monkeypa
     )
     sv = make_storage_view(["w"], st, layout, str(tmp_path / "ckpt"), io=FileIO())
 
-    wchain = gb.OneLayerCachedDTensorsRWChain(
+    wchain = gb.OneLayerCachedDTensorsCopyChain(
         src=cv_src,
         cache=_bridge_cache_view(gb.Shard(0), _BridgeMemCache(24)),
         dst=sv,
@@ -234,7 +234,7 @@ def test_cached_rw_chain_with_live_torch_d_tensor(torch_mesh, tmp_path, monkeypa
     assert type(wchain.check_constraints()) is gb.Ok
     assert type(gio.chain_save(0, wchain)) is gb.Ok
 
-    rchain = gb.OneLayerCachedDTensorsRWChain(
+    rchain = gb.OneLayerCachedDTensorsCopyChain(
         src=sv,
         cache=_bridge_cache_view(gb.Replicate(), _BridgeMemCache(24)),
         dst=cv_dst,
