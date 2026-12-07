@@ -139,8 +139,8 @@ MUTATIONS = [
     # contract) flips from raise to Ok. importorskip("torch") -> torch group.
     (
         "gdtensor_conn/dcp_backend.py",
-        "if local[-1] - local[0] + 1 != len(local):",
-        "if local[-1] - local[0] + 1 == len(local):",
+        "if local_runs[-1][1] - local_runs[0][0] != total:",
+        "if local_runs[-1][1] - local_runs[0][0] == total:",
         "tests/sim/test_audit_dcp_regressions.py::test_col_shard_get_file_offset_must_raise_invalidarg",
         "torch",
     ),
