@@ -6,7 +6,7 @@
 #   1. Lean  proof -- elan selects formal/lean/lean-toolchain
 #      (leanprover/lean4:v4.34.0); formal/lean/check.sh fails on any
 #      sorry/admit/axiom or compile error.
-#   2. TLC    -- scripts/get_tla_tools.sh provisions the pinned, sha256-verified
+#   2. TLC    -- scripts/get_tla_tools.sh provisions the version-pinned
 #      tla2tools.jar (v1.8.0) and formal/tla/run_tlc.sh model-checks the real
 #      CopyPlan / AtomicPublish specs over their S/N grids, the
 #      formal/tla/SlotLifecycle.tla slot-state model (per-ready-slot success,
