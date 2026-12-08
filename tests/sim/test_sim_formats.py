@@ -148,17 +148,15 @@ def _fail_safetensors_publish_sync(monkeypatch, root):
 
 
 def _fail_distcp_publish_sync(monkeypatch, root):
-    import os
+    sync = FileIO.sync
+    target = str(root / "__0_0.distcp.tmp")
 
-    fsync = os.fsync
-    target = root / "__0_0.distcp"
-
-    def fail_distcp_sync(fd):
-        if target.exists() and os.fstat(fd).st_ino == target.stat().st_ino:
+    def fail_distcp_sync(io, path):
+        if path == target:
             raise OSError("injected publication failure")
-        return fsync(fd)
+        return sync(io, path)
 
-    monkeypatch.setattr(os, "fsync", fail_distcp_sync)
+    monkeypatch.setattr(FileIO, "sync", fail_distcp_sync)
 
 
 @pytest.mark.parametrize("fmt", ["safetensors", "distcp"])

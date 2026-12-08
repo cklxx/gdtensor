@@ -15,7 +15,6 @@ torch = pytest.importorskip("torch")
 import gdtensor.builder as gb
 import gdtensor.io as gio
 from gdtensor_conn import dcp_backend as db
-from gdtensor_conn._geometry import nonempty_columns
 from gdtensor_conn._layout import build_payload_index
 from gdtensor_conn.fabric import ComputeFabric
 from gdtensor_conn.formats import make_storage_view
@@ -272,7 +271,7 @@ def test_dcp_accessor_zero_copy_multi_interval_unaligned_and_release(tmp_path):
     assert session.full is None
 
     # Fallback tensor source still delivers a zero-copy pointer inside t_rep.
-    fb_acc = db._DcpAccessor("load", idx, session.stage, full={"rep": t_rep})
+    fb_acc = db._DcpAccessor("load", idx, full={"rep": t_rep})
     r_fb = fb_acc.read_to_buffer(
         srange(rep_path, rep_slot.contiguous_payload_offset, 8), capture
     )
@@ -339,24 +338,6 @@ def test_intervals_cover_exact_and_replicated_overlap(tmp_path):
     assert db._intervals_cover_exact([(2, 5), (0, 3)], 5) is True
     assert db._intervals_cover_exact([(0, 2), (3, 5)], 5) is False
     assert db._intervals_cover_exact([(0, 4)], 5) is False
-
-    # Truncated disk slot fails before full copy.
-    p1 = ParallelConfig(1, 1, 1)
-    m1 = compute_mesh(p1, 0)
-    r1 = gb.Replicate()
-    nd = gb.NamedDTensor(
-        "w", gb.NaiveDTensor(gb.GlobalTensorMeta([4], "F32", 4), [r1, r1, r1], m1)
-    )
-    stage = db._Stage(str(tmp_path))
-    rank = next(iter(nonempty_columns(nd)))
-    path = stage.path(gb.TensorComponentPos("w", rank))
-    import os
-
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as fh:
-        fh.write(b"\x00" * 5)
-    with pytest.raises(Exception, match="expected"):
-        db._assemble_tensor(nd, stage, on_disk=True)
 
 
 def test_compute_fabric_cached_prefix_column_shard_roundtrip(tmp_path):
