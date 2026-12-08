@@ -28,7 +28,7 @@ from typing import BinaryIO, Dict, List
 
 import numpy as np
 
-from gdtensor.access import DTensorDataAccessor
+from gdtensor.access import DTensorDataAccessor, _bind_strided_to
 from gdtensor.builder import (
     DTensorTable,
     Ok,
@@ -37,9 +37,18 @@ from gdtensor.builder import (
 )
 from gdtensor.session import StorageLoadSession, StorageSaveSession
 
+from ._dcp_direct import (
+    _DirectTensorSource,
+    _FileSlice,
+    close_direct_sources,
+    read_exact_into as _read_exact_into,
+    row_major_strides as _row_major_strides,
+    try_build_direct_sources,
+)
 from ._geometry import itemsize_of, nonempty_columns, numel_of, tensor_shape
 from ._layout import PayloadIndex
 from ._result import catch, invalid, io_error, not_found
+from .iobackend import _strided_offsets
 
 STAGE_DIR = ".gdtensor_dcp_stage"
 
@@ -68,16 +77,6 @@ def _torch_dtype(meta):
 def _slot_key(pos: TensorComponentPos) -> str:
     safe = pos.tensor_id.replace("/", "_")
     return f"{safe}.slot{pos.rank}"
-
-
-def _read_exact_into(handle: io.BufferedReader, view: memoryview) -> int:
-    total = 0
-    while total < len(view):
-        n = handle.readinto(view[total:])
-        if not n:
-            break
-        total += n
-    return total
 
 
 def _check_slot_bytes(
@@ -312,7 +311,7 @@ def _empty_torch_tensor(meta):
     return torch.empty(tensor_shape(meta), dtype=_torch_dtype(meta))
 
 
-def _real_dcp_load(table: DTensorTable, root: str) -> Dict[str, object]:
+def _torch_dcp_load(table: DTensorTable, root: str) -> Dict[str, object]:
     from torch.distributed.checkpoint import load as dcp_load
 
     state: Dict[str, object] = {
@@ -321,6 +320,13 @@ def _real_dcp_load(table: DTensorTable, root: str) -> Dict[str, object]:
     }
     dcp_load(state, checkpoint_id=root, no_dist=True)
     return state
+
+
+def _real_dcp_load(table: DTensorTable, root: str) -> Dict[str, object]:
+    direct = try_build_direct_sources(table, root)
+    if direct is not None:
+        return direct
+    return _torch_dcp_load(table, root)
 
 
 def _storage_offsets(root: str) -> Dict[str, int]:
@@ -340,16 +346,6 @@ def _chunk_flat_offset(offs, shape) -> int:
         stride = prod(shape[i + 1 :]) if i + 1 < len(shape) else 1
         flat += int(o) * stride
     return flat
-
-
-def _row_major_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
-    ndim = len(shape)
-    if ndim == 0:
-        return ()
-    strides = [1] * ndim
-    for d in range(ndim - 2, -1, -1):
-        strides[d] = strides[d + 1] * shape[d + 1]
-    return tuple(strides)
 
 
 def _map_global_point(
@@ -500,57 +496,6 @@ def _intervals_chunk_local_run(intervals, gshape, ch_off, ch_shape):
     return local_runs[0][0], total
 
 
-class _FileSlice(io.RawIOBase):
-    """Read-only seekable window over ``[start, start + length)`` of a binary
-    file handle, so ``zipfile.ZipFile`` parses central-directory headers without
-    loading gigabyte ``.distcp`` payloads into memory."""
-
-    def __init__(self, handle: BinaryIO, start: int, length: int) -> None:
-        self._handle = handle
-        self._start = start
-        self._length = max(0, length)
-        self._pos = 0
-
-    def readable(self) -> bool:
-        return True
-
-    def seekable(self) -> bool:
-        return True
-
-    def tell(self) -> int:
-        return self._pos
-
-    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
-        if whence == io.SEEK_SET:
-            target = offset
-        elif whence == io.SEEK_CUR:
-            target = self._pos + offset
-        elif whence == io.SEEK_END:
-            target = self._length + offset
-        else:
-            raise ValueError(f"unsupported whence {whence}")
-        if target < 0:
-            raise ValueError(f"negative seek position {target}")
-        self._pos = target
-        return self._pos
-
-    def read(self, size: int = -1) -> bytes:
-        rem = self._length - self._pos
-        if rem <= 0:
-            return b""
-        want = rem if size is None or size < 0 else min(size, rem)
-        self._handle.seek(self._start + self._pos)
-        data = self._handle.read(want)
-        self._pos += len(data)
-        return data
-
-    def readinto(self, b) -> int:
-        data = self.read(len(b))
-        n = len(data)
-        b[:n] = data
-        return n
-
-
 def _resolve_file_entries(
     root: str,
     rel: str,
@@ -629,25 +574,77 @@ def _resolve_one_subarchive(root: str, rel: str, fqn: str, sd, handle: BinaryIO)
     return (rel, int(sd.offset) + data_in_sub, file_size)
 
 
-def _resolve_slot(index: PayloadIndex, rng):
-    """Map a file/payload-offset range back to its owning slot."""
-    fp = index.files.get(rng.file_path)
+def _resolve_span(index: PayloadIndex, file_path: str, start: int, end: int):
+    fp = index.files.get(file_path)
     if fp is None:
-        raise invalid("global_range", f"unknown file {rng.file_path}")
-    k = bisect_right(fp.starts, rng.contiguous_payload_offset) - 1
+        raise invalid("global_range", f"unknown file {file_path}")
+    k = bisect_right(fp.starts, start) - 1
     if k < 0:
         raise invalid("global_range", "payload offset before first slot")
     slot = fp.slots[k]
-    end = rng.contiguous_payload_offset + rng.size
     if end > slot.contiguous_payload_offset + slot.nbytes:
         raise invalid("global_range", "range crosses a slot boundary")
-    rel = rng.contiguous_payload_offset - slot.contiguous_payload_offset
-    return slot, rel
+    return slot, start - slot.contiguous_payload_offset
+
+
+def _resolve_slot(index: PayloadIndex, rng):
+    """Map a file/payload-offset range back to its owning slot."""
+    start = rng.contiguous_payload_offset
+    return _resolve_span(index, rng.file_path, start, start + rng.size)
+
+
+def _tile_bounds(base: int, width: int, counts, strides) -> tuple[int, int]:
+    if (
+        width < 0
+        or len(counts) != len(strides)
+        or any(c < 0 for c in counts)
+        or any(s < 0 for s in strides)
+    ):
+        raise invalid("global_range", "invalid tile width, counts, or strides")
+    if width == 0 or any(c == 0 for c in counts):
+        return base, 0
+    end = base + width + sum((c - 1) * s for c, s in zip(counts, strides))
+    return end, width * prod(counts)
+
+
+def _is_contiguous_tile(width: int, counts, strides) -> bool:
+    expect = width
+    for c, s in zip(reversed(counts), reversed(strides)):
+        if c > 1 and s != expect:
+            return False
+        expect *= c
+    return True
+
+
+def _copy_tensor_slot_into(
+    flat_u8: np.ndarray,
+    intervals: np.ndarray,
+    prefix: np.ndarray,
+    isz: int,
+    rel: int,
+    size: int,
+    dst: memoryview,
+) -> None:
+    if size == 0:
+        return
+    out = np.frombuffer(dst, dtype=np.uint8)
+    i = int(np.searchsorted(prefix, rel, side="right")) - 1
+    g0 = int(intervals[i, 0]) * isz + (rel - int(prefix[i]))
+    take = min(int(prefix[i + 1]) - rel, size)
+    out[:take] = flat_u8[g0 : g0 + take]
+    cursor = take
+    i += 1
+    while cursor < size:
+        lo_b = int(intervals[i, 0]) * isz
+        seg = min(int(intervals[i, 1]) * isz - lo_b, size - cursor)
+        out[cursor : cursor + seg] = flat_u8[lo_b : lo_b + seg]
+        cursor += seg
+        i += 1
 
 
 class _DcpAccessor(DTensorDataAccessor):
-    """Routes gdtensor copy ranges to staged slots (save) or to full tensors
-    loaded by real DCP (load)."""
+    """Routes gdtensor copy ranges to staged slots (save) or to direct DCP
+    chunk readers / fallback tensors loaded by real DCP (load)."""
 
     def __init__(
         self,
@@ -664,15 +661,23 @@ class _DcpAccessor(DTensorDataAccessor):
         self.index = index
         self.stage = stage
         self.full: Dict[str, object] = full if full is not None else {}
+        self._loaded = full is not None
         self._flat_u8: Dict[str, np.ndarray] = {}
         self._slot_bytes: Dict[TensorComponentPos, tuple[np.ndarray, np.ndarray]] = {}
 
     def cache_identity(self) -> object | None:
         return self.identity() if self.identity is not None else None
 
+    def _ensure_loaded(self) -> None:
+        if not self._loaded and self.load_full is not None:
+            self.full = self.load_full()
+            self._loaded = True
+
     def release(self) -> None:
+        close_direct_sources(self.full)
         self._flat_u8.clear()
         self.full = {}
+        self._loaded = False
 
     def _byte_intervals(self, slot) -> tuple[np.ndarray, np.ndarray]:
         cached = self._slot_bytes.get(slot.pos)
@@ -694,6 +699,17 @@ class _DcpAccessor(DTensorDataAccessor):
             view = _tensor_u8(self.full[tensor_id])
             self._flat_u8[tensor_id] = view
         return view
+
+    def _read_slot_into(self, slot, rel: int, size: int, dst: memoryview) -> None:
+        intervals, prefix = self._byte_intervals(slot)
+        src = self.full[slot.pos.tensor_id]
+        if isinstance(src, _DirectTensorSource):
+            src.read_slot_bytes(intervals, prefix, rel, size, dst)
+            return
+        flat_u8 = self._tensor_bytes(slot.pos.tensor_id)
+        _copy_tensor_slot_into(
+            flat_u8, intervals, prefix, int(slot.itemsize), rel, size, dst
+        )
 
     def _write_process(self, slot, rel: int, data: bytes | bytearray) -> None:
         path = self.stage.path(slot.pos)
@@ -724,33 +740,51 @@ class _DcpAccessor(DTensorDataAccessor):
         from .access import call_buffer_callback
 
         slot, rel = _resolve_slot(self.index, global_range)
-        if not self.full and self.load_full is not None:
-            self.full = self.load_full()
+        self._ensure_loaded()
         size = int(global_range.size)
         if size == 0:
             call_buffer_callback(read_to_buffer, np.empty(0, dtype=np.uint8))
             return
-        flat_u8 = self._tensor_bytes(slot.pos.tensor_id)
         intervals, prefix = self._byte_intervals(slot)
+        src = self.full[slot.pos.tensor_id]
+        if isinstance(src, _DirectTensorSource):
+            out = np.empty(size, dtype=np.uint8)
+            src.read_slot_bytes(intervals, prefix, rel, size, memoryview(out))
+            call_buffer_callback(read_to_buffer, out)
+            return
+        flat_u8 = self._tensor_bytes(slot.pos.tensor_id)
         isz = int(slot.itemsize)
         i0 = int(np.searchsorted(prefix, rel, side="right")) - 1
         g0 = int(intervals[i0, 0]) * isz + (rel - int(prefix[i0]))
-        avail0 = int(prefix[i0 + 1]) - rel
-        if avail0 >= size:
+        if int(prefix[i0 + 1]) - rel >= size:
             # Zero-copy slice directly into the loaded torch tensor buffer.
             call_buffer_callback(read_to_buffer, flat_u8[g0 : g0 + size])
             return
         out = np.empty(size, dtype=np.uint8)
-        out[:avail0] = flat_u8[g0 : g0 + avail0]
-        cursor = avail0
-        idx = i0 + 1
-        while cursor < size:
-            lo_b = int(intervals[idx, 0]) * isz
-            seg = min(int(intervals[idx, 1]) * isz - lo_b, size - cursor)
-            out[cursor : cursor + seg] = flat_u8[lo_b : lo_b + seg]
-            cursor += seg
-            idx += 1
+        _copy_tensor_slot_into(
+            flat_u8, intervals, prefix, isz, rel, size, memoryview(out)
+        )
         call_buffer_callback(read_to_buffer, out)
+
+    @_bind_strided_to(read_to_buffer)
+    @catch
+    def _read_strided_to_buffer(self, path, base, width, counts, strides, buffer):
+        end, total = _tile_bounds(base, width, counts, strides)
+        slot, rel = _resolve_span(self.index, path, base, end)
+        self._ensure_loaded()
+        mv = memoryview(buffer).cast("B")
+        if len(mv) != total:
+            raise invalid(
+                "buffer_len", f"tile buffer has {len(mv)} bytes, expected {total}"
+            )
+        if total == 0:
+            return
+        if _is_contiguous_tile(width, counts, strides):
+            self._read_slot_into(slot, rel, total, mv)
+            return
+        for idx, offset in enumerate(_strided_offsets(rel, counts, strides)):
+            start = idx * width
+            self._read_slot_into(slot, offset, width, mv[start : start + width])
 
 
 def _vote(coord, ok: bool) -> bool:
@@ -1003,6 +1037,7 @@ class DcpLoadSession(StorageLoadSession):
         if self.state != "open":
             raise invalid("session", f"finish on {self.state} session")
         self.state = "finished"
+        close_direct_sources(self.full)
         self.full = None
         for accessor in list(self._accessors):
             accessor.release()

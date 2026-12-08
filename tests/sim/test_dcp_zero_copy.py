@@ -229,9 +229,9 @@ def test_dcp_accessor_zero_copy_multi_interval_unaligned_and_release(tmp_path):
     )
     assert type(r_rep) is gb.Ok
     assert session.full is not None
-    rep_tensor = session.full["rep"]
-    assert isinstance(rep_tensor, torch.Tensor)
-    assert seen["ptr"] == rep_tensor.data_ptr()
+    rep_src = session.full["rep"]
+    assert isinstance(rep_src, db._DirectTensorSource)
+    pool = rep_src.pool
     assert seen["data"] == t_rep.view(torch.uint8).numpy().tobytes()
 
     # Zero-byte read succeeds without touching payload bytes.
@@ -252,10 +252,22 @@ def test_dcp_accessor_zero_copy_multi_interval_unaligned_and_release(tmp_path):
     assert type(r_col) is gb.Ok
     assert seen["data"] == want_col[3:22]
 
-    # Finish drops the materialized full tensors from both session and accessor.
+    # Finish closes opened file descriptors and drops sources from session/accessor.
     assert type(session.finish()) is gb.Ok
     assert session.full is None
     assert acc.full == {}
+    assert pool._closed and not pool._handles
+
+    # Fallback tensor source still delivers a zero-copy pointer inside t_rep.
+    fb_acc = db._DcpAccessor("load", idx, session.stage, full={"rep": t_rep})
+    r_fb = fb_acc.read_to_buffer(
+        srange(rep_path, rep_slot.contiguous_payload_offset, 8), capture
+    )
+    assert type(r_fb) is gb.Ok
+    assert seen["ptr"] == t_rep.data_ptr()
+    assert seen["data"] == t_rep.view(torch.uint8).numpy().tobytes()
+    fb_acc.release()
+    assert fb_acc.full == {}
 
 
 def test_dcp_save_assemble_disk_and_all_dtypes(tmp_path):
@@ -368,3 +380,277 @@ def test_compute_fabric_cached_prefix_column_shard_roundtrip(tmp_path):
         np.testing.assert_array_equal(dst.buffers[r]["proj"], src.buffers[r]["proj"])
         assert len(dst.intervals(r, "proj")) == 64
         assert (r, "proj") in dst._prefix
+
+
+def _single_tensor_table(fqn: str, shape: list[int], dtype: str, isz: int):
+    p1 = ParallelConfig(1, 1, 1)
+    m1 = compute_mesh(p1, 0)
+    r1 = gb.Replicate()
+    nd = gb.NamedDTensor(
+        fqn, gb.NaiveDTensor(gb.GlobalTensorMeta(shape, dtype, isz), [r1, r1, r1], m1)
+    )
+    return gb.DTensorTable([nd]), p1
+
+
+def _rewrite_first_zip(root, mutator) -> None:
+    import pickle
+    import zipfile
+
+    md_path = root / ".metadata"
+    md = pickle.loads(md_path.read_bytes())
+    idx, sd = next(iter(md.storage_data.items()))
+    arc_path = root / sd.relative_path
+    old = arc_path.read_bytes()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(old[sd.offset : sd.offset + sd.length])) as zin:
+        with zipfile.ZipFile(buf, "w") as zout:
+            mutator(zin, zout)
+    new_sub = buf.getvalue()
+    arc_path.write_bytes(new_sub)
+    sd.offset = 0
+    sd.length = len(new_sub)
+    md.storage_data[idx] = sd
+    md_path.write_bytes(pickle.dumps(md))
+
+
+def _load_single(root, table, p1):
+    st = storage_table(table, p1, "mirror")
+    lay = layout_builder("per_rank", st, p1, "distcp", 1)
+    ids = [nd.global_tensor_id for nd in st.named_d_tensors]
+    dst = ComputeFabric(table).allocate()
+    sv = make_storage_view(ids, st, lay, str(root), FileIO())
+    res = gio.rank_load(0, compute_view(table, dst, 0), sv)
+    return res, dst
+
+
+def test_direct_reader_falls_back_on_transposed_view(tmp_path):
+    from torch.distributed.checkpoint import save as dcp_save
+
+    base = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    transposed = base.t()  # shape (4, 3), stride (1, 4) in archive/data.pkl
+    dcp_save({"w": transposed}, checkpoint_id=str(tmp_path), no_dist=True)
+
+    table, p1 = _single_tensor_table("w", [4, 3], "F32", 4)
+    assert db.try_build_direct_sources(table, str(tmp_path)) is None
+
+    res, dst = _load_single(tmp_path, table, p1)
+    assert type(res) is gb.Ok
+    want = transposed.contiguous().reshape(-1).view(torch.uint8).numpy()
+    np.testing.assert_array_equal(dst.buffers[0]["w"], want)
+
+
+def test_direct_reader_falls_back_on_compressed_zip(tmp_path):
+    import zipfile
+    from torch.distributed.checkpoint import save as dcp_save
+
+    tensor = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    dcp_save({"w": tensor}, checkpoint_id=str(tmp_path), no_dist=True)
+
+    def compress_all(zin, zout):
+        for zi in zin.infolist():
+            zout.writestr(zi.filename, zin.read(zi), compress_type=zipfile.ZIP_DEFLATED)
+
+    _rewrite_first_zip(tmp_path, compress_all)
+    table, p1 = _single_tensor_table("w", [4, 8], "F32", 4)
+    assert db.try_build_direct_sources(table, str(tmp_path)) is None
+
+    res, dst = _load_single(tmp_path, table, p1)
+    assert type(res) is gb.Ok
+    np.testing.assert_array_equal(
+        dst.buffers[0]["w"], tensor.reshape(-1).view(torch.uint8).numpy()
+    )
+
+
+def test_direct_reader_whitelist_rejects_non_standard_archives(tmp_path):
+    import pickle
+    import shutil
+    import zipfile
+    from torch.distributed.checkpoint import save as dcp_save
+
+    base_dir = tmp_path / "orig"
+    dcp_save(
+        {"w": torch.arange(8, dtype=torch.float32)},
+        checkpoint_id=str(base_dir),
+        no_dist=True,
+    )
+    table_f32, _ = _single_tensor_table("w", [8], "F32", 4)
+    good = db.try_build_direct_sources(table_f32, str(base_dir))
+    assert good is not None
+    db.close_direct_sources(good)
+
+    # Dtype mismatch (F32 on disk, BF16 requested).
+    table_bf16, _ = _single_tensor_table("w", [8], "BF16", 2)
+    assert db.try_build_direct_sources(table_bf16, str(base_dir)) is None
+
+    # Big-endian byteorder marker.
+    d_be = tmp_path / "be"
+    shutil.copytree(base_dir, d_be)
+    _rewrite_first_zip(
+        d_be,
+        lambda zin, zout: [
+            zout.writestr(
+                zi.filename,
+                b"big" if zi.filename == "archive/byteorder" else zin.read(zi),
+                compress_type=zipfile.ZIP_STORED,
+            )
+            for zi in zin.infolist()
+        ],
+    )
+    assert db.try_build_direct_sources(table_f32, str(d_be)) is None
+
+    # Unsupported archive format version.
+    d_ver = tmp_path / "ver"
+    shutil.copytree(base_dir, d_ver)
+    _rewrite_first_zip(
+        d_ver,
+        lambda zin, zout: [
+            zout.writestr(
+                zi.filename,
+                b"99\n" if zi.filename == "archive/version" else zin.read(zi),
+                compress_type=zipfile.ZIP_STORED,
+            )
+            for zi in zin.infolist()
+        ],
+    )
+    assert db.try_build_direct_sources(table_f32, str(d_ver)) is None
+
+    # Non-whitelisted pickle global in archive/data.pkl.
+    d_pkl = tmp_path / "pkl"
+    shutil.copytree(base_dir, d_pkl)
+    _rewrite_first_zip(
+        d_pkl,
+        lambda zin, zout: [
+            zout.writestr(
+                zi.filename,
+                pickle.dumps({"custom": 1})
+                if zi.filename == "archive/data.pkl"
+                else zin.read(zi),
+                compress_type=zipfile.ZIP_STORED,
+            )
+            for zi in zin.infolist()
+        ],
+    )
+    assert db.try_build_direct_sources(table_f32, str(d_pkl)) is None
+
+    # Path traversal relative_path.
+    d_esc = tmp_path / "esc"
+    shutil.copytree(base_dir, d_esc)
+    md = pickle.loads((d_esc / ".metadata").read_bytes())
+    for sd in md.storage_data.values():
+        sd.relative_path = "../orig/__0_0.distcp"
+    (d_esc / ".metadata").write_bytes(pickle.dumps(md))
+    assert db.try_build_direct_sources(table_f32, str(d_esc)) is None
+
+
+def test_direct_reader_partial_table_scalar_empty_grad_and_nd_box_chunks(tmp_path):
+    import pickle
+    from torch.distributed.checkpoint import save as dcp_save
+    from torch.distributed.checkpoint.metadata import (
+        ChunkStorageMetadata,
+        MetadataIndex,
+        TensorStorageMetadata,
+    )
+
+    # Partial load with 0-D scalar, empty tensor, requires_grad=True, and extra keys.
+    d_part = tmp_path / "part"
+    t_scalar = torch.tensor(-3.75, dtype=torch.float64)
+    t_grad = torch.tensor([1.5, -2.0, 4.25], dtype=torch.bfloat16, requires_grad=True)
+    dcp_save(
+        {
+            "scalar": t_scalar,
+            "grad_w": t_grad,
+            "empty": torch.empty((0, 4), dtype=torch.float32),
+            "unrequested": torch.ones((16,), dtype=torch.float32),
+            "extra._extra_state": io.BytesIO(b"opaque"),
+        },
+        checkpoint_id=str(d_part),
+        no_dist=True,
+    )
+    p1 = ParallelConfig(1, 1, 1)
+    m1 = compute_mesh(p1, 0)
+    r1 = gb.Replicate()
+    table = gb.DTensorTable(
+        [
+            gb.NamedDTensor(
+                "scalar",
+                gb.NaiveDTensor(gb.GlobalTensorMeta([], "F64", 8), [r1, r1, r1], m1),
+            ),
+            gb.NamedDTensor(
+                "grad_w",
+                gb.NaiveDTensor(gb.GlobalTensorMeta([3], "BF16", 2), [r1, r1, r1], m1),
+            ),
+            gb.NamedDTensor(
+                "empty",
+                gb.NaiveDTensor(
+                    gb.GlobalTensorMeta([0, 4], "F32", 4), [r1, r1, r1], m1
+                ),
+            ),
+        ]
+    )
+    direct = db.try_build_direct_sources(table, str(d_part))
+    assert direct is not None
+    db.close_direct_sources(direct)
+    res, dst = _load_single(d_part, table, p1)
+    assert type(res) is gb.Ok
+    np.testing.assert_array_equal(
+        dst.buffers[0]["scalar"], t_scalar.reshape(-1).view(torch.uint8).numpy()
+    )
+    np.testing.assert_array_equal(
+        dst.buffers[0]["grad_w"], t_grad.detach().view(torch.uint8).numpy()
+    )
+
+    # Multi-chunk 2D column-sharded (non-flat box) DCP archive + unaligned byte slice.
+    full = torch.arange(24, dtype=torch.int32).reshape(4, 6)
+    d_left = tmp_path / "left"
+    d_right = tmp_path / "right"
+    d_box = tmp_path / "box"
+    d_box.mkdir()
+    dcp_save({"m": full[:, :2].contiguous()}, checkpoint_id=str(d_left), no_dist=True)
+    dcp_save({"m": full[:, 2:].contiguous()}, checkpoint_id=str(d_right), no_dist=True)
+    md_l = pickle.loads((d_left / ".metadata").read_bytes())
+    md_r = pickle.loads((d_right / ".metadata").read_bytes())
+    (d_box / "__0_0.distcp").write_bytes((d_left / "__0_0.distcp").read_bytes())
+    (d_box / "__1_0.distcp").write_bytes((d_right / "__0_0.distcp").read_bytes())
+    sd_l = next(iter(md_l.storage_data.values()))
+    sd_r = next(iter(md_r.storage_data.values()))
+    sd_l.relative_path = "__0_0.distcp"
+    sd_r.relative_path = "__1_0.distcp"
+    md_l.state_dict_metadata["m"] = TensorStorageMetadata(
+        properties=md_l.state_dict_metadata["m"].properties,
+        size=torch.Size([4, 6]),
+        chunks=[
+            ChunkStorageMetadata(torch.Size([0, 0]), torch.Size([4, 2])),
+            ChunkStorageMetadata(torch.Size([0, 2]), torch.Size([4, 4])),
+        ],
+    )
+    md_l.storage_data = {
+        MetadataIndex("m", torch.Size([0, 0])): sd_l,
+        MetadataIndex("m", torch.Size([0, 2])): sd_r,
+    }
+    (d_box / ".metadata").write_bytes(pickle.dumps(md_l))
+
+    t_box, _ = _single_tensor_table("m", [4, 6], "I32", 4)
+    srcs = db.try_build_direct_sources(t_box, str(d_box))
+    assert srcs is not None
+    src_m = srcs["m"]
+    assert isinstance(src_m, db._DirectTensorSource)
+    assert src_m.box_chunks and not src_m.flat_chunks
+    out = bytearray(29)
+    src_m.read_global_bytes(5, 29, memoryview(out))
+    want = full.reshape(-1).view(torch.uint8).numpy().tobytes()
+    assert bytes(out) == want[5:34]
+    db.close_direct_sources(srcs)
+
+    res_b, dst_b = _load_single(d_box, t_box, p1)
+    assert type(res_b) is gb.Ok
+    assert dst_b.buffers[0]["m"].tobytes() == want
+
+    # Truncating file mid-session raises Err(GDTensorIOError).
+    srcs2 = db.try_build_direct_sources(t_box, str(d_box))
+    assert srcs2 is not None
+    (d_box / "__0_0.distcp").write_bytes(b"")
+    src2 = srcs2["m"]
+    assert isinstance(src2, db._DirectTensorSource)
+    with pytest.raises(Exception, match="unexpected EOF"):
+        src2.read_global_bytes(0, 8, memoryview(bytearray(8)))
+    db.close_direct_sources(srcs2)
