@@ -7,7 +7,6 @@ import numpy as np
 from gdtensor.access import DTensorDataAccessor
 from gdtensor.builder import DTensorTable, global_tensor_meta_of
 from ._geometry import (
-    iv_prefix,
     iv_total,
     named_of,
     owned_intervals,
@@ -29,16 +28,35 @@ class ComputeFabric:
     def __init__(self, table: DTensorTable) -> None:
         self.table = table
         self.buffers: Dict[int, Dict[str, np.ndarray]] = {}
+        self._by_id = {nd.global_tensor_id: nd for nd in table.named_d_tensors}
         self._iv: Dict[tuple, np.ndarray] = {}
+        self._prefix: Dict[tuple, np.ndarray] = {}
         self.comm_bytes = 0
+
+    def named(self, tensor_id: str):
+        hit = self._by_id.get(tensor_id)
+        if hit is not None:
+            return hit
+        return named_of(self.table, tensor_id)
 
     def intervals(self, rank: int, tensor_id: str) -> np.ndarray:
         key = (rank, tensor_id)
         if key not in self._iv:
-            self._iv[key] = owned_intervals(
-                named_of(self.table, tensor_id), "compute", rank
-            )
+            self._iv[key] = owned_intervals(self.named(tensor_id), "compute", rank)
         return self._iv[key]
+
+    def prefix(self, rank: int, tensor_id: str) -> np.ndarray:
+        key = (rank, tensor_id)
+        pref = self._prefix.get(key)
+        if pref is not None:
+            return pref
+        iv = self.intervals(rank, tensor_id)
+        pref = np.empty(len(iv) + 1, dtype=np.int64)
+        pref[0] = 0
+        if len(iv):
+            np.cumsum(iv[:, 1] - iv[:, 0], out=pref[1:])
+        self._prefix[key] = pref
+        return pref
 
     def allocate(
         self, ranks: Optional[List[int]] = None, fill: Optional[Callable] = None
@@ -70,7 +88,7 @@ class ComputeFabric:
 
 
 def _locate_range(fabric, rank, rng):
-    nd = named_of(fabric.table, rng.global_tensor_id)
+    nd = fabric.named(rng.global_tensor_id)
     isz = global_tensor_meta_of(nd).itemsize
     if rng.global_tensor_offset % isz or rng.size % isz:
         raise invalid("global_range", f"compute range {rng} is not element aligned")
@@ -83,7 +101,8 @@ def _locate_range(fabric, rank, rng):
         iv = fabric.intervals(r, rng.global_tensor_id)
         k = int(np.searchsorted(iv[:, 0], e0, side="right")) - 1
         if k >= 0 and iv[k, 1] >= e1:
-            local = int(iv_prefix(iv, np.array([e0]))[0]) * isz
+            pref = fabric.prefix(r, rng.global_tensor_id)
+            local = (int(pref[k]) + (e0 - int(iv[k, 0]))) * isz
             return r, buf[local : local + rng.size]
     raise invalid("global_range", f"no rank owns compute range {rng}")
 

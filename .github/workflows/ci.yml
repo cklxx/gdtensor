@@ -134,7 +134,7 @@ jobs:
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
             | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Lean proof + real TLC model checking (pinned, sha256-verified jar)
+      - name: Lean proof + real TLC model checking (version-pinned v1.8.0 jar)
         run: bash scripts/formal_gate.sh
 
   gate:
