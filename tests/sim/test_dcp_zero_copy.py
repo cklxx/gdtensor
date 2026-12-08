@@ -252,11 +252,24 @@ def test_dcp_accessor_zero_copy_multi_interval_unaligned_and_release(tmp_path):
     assert type(r_col) is gb.Ok
     assert seen["data"] == want_col[3:22]
 
+    # Negative range size is rejected before reading.
+    r_neg = acc.read_to_buffer(
+        srange(rep_path, rep_slot.contiguous_payload_offset, -1), capture
+    )
+    assert type(r_neg) is gb.Err
+
     # Finish closes opened file descriptors and drops sources from session/accessor.
     assert type(session.finish()) is gb.Ok
     assert session.full is None
     assert acc.full == {}
     assert pool._closed and not pool._handles
+
+    # Reading after finish returns Err instead of reopening the session.
+    r_after = acc.read_to_buffer(
+        srange(rep_path, rep_slot.contiguous_payload_offset, 8), capture
+    )
+    assert type(r_after) is gb.Err
+    assert session.full is None
 
     # Fallback tensor source still delivers a zero-copy pointer inside t_rep.
     fb_acc = db._DcpAccessor("load", idx, session.stage, full={"rep": t_rep})
@@ -654,3 +667,20 @@ def test_direct_reader_partial_table_scalar_empty_grad_and_nd_box_chunks(tmp_pat
     with pytest.raises(Exception, match="unexpected EOF"):
         src2.read_global_bytes(0, 8, memoryview(bytearray(8)))
     db.close_direct_sources(srcs2)
+
+    # 0-D scalar works in _raw_payload_bases (empty torch.Size([]) offset).
+    bases_part = db._raw_payload_bases(str(d_part))
+    assert "scalar" in bases_part and bases_part["scalar"][0][4] == ()
+
+    # Spoofed literal tuple in data.pkl cannot forge _rebuild_tensor_v2.
+    from gdtensor_conn._dcp_direct import _verify_tensor_pickle
+
+    spoof = pickle.dumps(("tensor_v2", ("FloatStorage", "0", 8), 0, (8,), (1,)))
+    assert _verify_tensor_pickle(spoof, "FloatStorage", "0", (8,)) is False
+
+    # Absolute relative_path pointing inside root is still rejected.
+    md_abs = pickle.loads((d_part / ".metadata").read_bytes())
+    for sd in md_abs.storage_data.values():
+        sd.relative_path = str((d_part / sd.relative_path).resolve())
+    (d_part / ".metadata").write_bytes(pickle.dumps(md_abs))
+    assert db.try_build_direct_sources(table, str(d_part)) is None

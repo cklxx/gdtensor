@@ -36,6 +36,8 @@ from ._result import io_error
 _MAX_META_ENTRY_BYTES = 64
 _MAX_DATA_PKL_BYTES = 65536
 _MAX_ND_CHUNKS = 1024
+_TENSOR_TAG = object()
+_STORAGE_TAG = object()
 
 _TORCH_STORAGE_TYPES: Dict[str, str] = {
     "F16": "HalfStorage",
@@ -153,7 +155,7 @@ def _stub_rebuild_tensor_v2(*args):
     storage, offset, size, stride, requires_grad, hooks = args[:6]
     if type(requires_grad) is not bool or type(hooks) is not dict or hooks:
         raise _UnsupportedPickle("unexpected tensor flags or hooks")
-    return ("tensor_v2", storage, offset, size, stride)
+    return (_TENSOR_TAG, storage, offset, size, stride)
 
 
 class _TensorHeaderUnpickler(pickle.Unpickler):
@@ -179,7 +181,7 @@ class _TensorHeaderUnpickler(pickle.Unpickler):
             or type(numel) is not int
         ):
             raise _UnsupportedPickle("unsupported storage descriptor")
-        return (st_name, key, numel)
+        return (_STORAGE_TAG, st_name, key, numel)
 
 
 def _int_tuple(val: object) -> Optional[Tuple[int, ...]]:
@@ -200,12 +202,16 @@ def _verify_tensor_pickle(
         parsed = _TensorHeaderUnpickler(io.BytesIO(raw)).load()
     except Exception:
         return False
-    if type(parsed) is not tuple or len(parsed) != 5 or parsed[0] != "tensor_v2":
+    if type(parsed) is not tuple or len(parsed) != 5 or parsed[0] is not _TENSOR_TAG:
         return False
     storage, offset, size_raw, stride_raw = parsed[1], parsed[2], parsed[3], parsed[4]
-    if type(storage) is not tuple or len(storage) != 3:
+    if (
+        type(storage) is not tuple
+        or len(storage) != 4
+        or storage[0] is not _STORAGE_TAG
+    ):
         return False
-    st_name, key, st_numel = storage
+    st_name, key, st_numel = storage[1], storage[2], storage[3]
     size = _int_tuple(size_raw)
     stride = _int_tuple(stride_raw)
     if size is None or stride is None or type(offset) is not int:
@@ -256,6 +262,8 @@ class _FdPool:
             raise io_error("read", "DCP load session already finished", path)
 
     def get(self, path: str) -> io.FileIO:
+        if self._closed:
+            raise io_error("read", "DCP load session already finished", path)
         cache: Optional[Dict[str, io.FileIO]] = getattr(self._local, "fds", None)
         if cache is None:
             cache = {}
@@ -305,7 +313,7 @@ def _read_from_file(pool: _FdPool, path: str, file_off: int, dst: memoryview) ->
         fh = pool.get(path)
         fh.seek(file_off)
         got = read_exact_into(fh, dst)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise io_error("read", str(exc), path) from None
     if got != len(dst):
         raise io_error(
@@ -372,6 +380,10 @@ class _DirectTensorSource:
         self._read_nd(g_lo, size, dst)
 
     def _read_flat(self, g_lo: int, size: int, dst: memoryview) -> None:
+        if g_lo < 0 or size < 0 or g_lo + size > self.flat_chunks[-1].byte_hi:
+            raise io_error(
+                "read", f"global byte range [{g_lo}, {g_lo + size}) out of bounds"
+            )
         pos = 0
         cur = g_lo
         idx = bisect_right(self.flat_starts, cur) - 1
@@ -500,7 +512,9 @@ def _read_bounded_entry(
     zi = by_name.get(name)
     if zi is None or zi.file_size > limit or (zi.flag_bits & 0x1) != 0:
         return None
-    return zf.read(zi)
+    with zf.open(zi, "r") as entry:
+        data = entry.read(limit + 1)
+    return data if len(data) <= limit else None
 
 
 def _validate_subarchive(
@@ -547,9 +561,14 @@ def _validate_subarchive(
         ):
             return None
         header_offset = zi.header_offset
+    if header_offset < 0 or header_offset + 30 > sd_len:
+        return None
     fh.seek(sd_off + header_offset)
     lh = fh.read(30)
     if len(lh) != 30 or lh[:4] != b"PK\x03\x04":
+        return None
+    lflags, lcomp = struct.unpack("<HH", lh[6:10])
+    if (lflags & 0x1) != 0 or lcomp != zipfile.ZIP_STORED:
         return None
     nlen, elen = struct.unpack("<HH", lh[26:30])
     data_base = sd_off + header_offset + 30 + nlen + elen
@@ -559,6 +578,8 @@ def _validate_subarchive(
 
 
 def _safe_regular_path(root_real: str, rel: str) -> Optional[Tuple[str, int]]:
+    if not rel or os.path.isabs(rel):
+        return None
     full = os.path.realpath(os.path.join(root_real, rel))
     if full == root_real or os.path.commonpath([root_real, full]) != root_real:
         return None
@@ -595,17 +616,13 @@ class _TensorPlan:
 
 
 def _plan_one_tensor(
-    nd, sd_meta: dict, by_fqn: dict, torch_mod
+    nd, sd_meta: dict, by_fqn: dict, torch_mod, ts_meta_cls
 ) -> Optional[_TensorPlan]:
     fqn = nd.global_tensor_id
     meta = global_tensor_meta_of(nd)
     storage_name = _TORCH_STORAGE_TYPES.get(meta.dtype)
     ts = sd_meta.get(fqn)
-    if (
-        storage_name is None
-        or ts is None
-        or type(ts).__name__ != "TensorStorageMetadata"
-    ):
+    if storage_name is None or ts is None or type(ts) is not ts_meta_cls:
         return None
     gshape = tensor_shape(meta)
     props = getattr(ts, "properties", None)
@@ -738,6 +755,7 @@ def _build_direct_sources_checked(
     table: DTensorTable, root: str
 ) -> Optional[Dict[str, object]]:
     import torch
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 
     with open(os.path.join(root, ".metadata"), "rb") as handle:
         meta = pickle.load(handle)
@@ -751,7 +769,7 @@ def _build_direct_sources_checked(
         return None
     plans: List[_TensorPlan] = []
     for nd in table.named_d_tensors:
-        plan = _plan_one_tensor(nd, sd_meta, by_fqn, torch)
+        plan = _plan_one_tensor(nd, sd_meta, by_fqn, torch, TensorStorageMetadata)
         if plan is None:
             return None
         plans.append(plan)

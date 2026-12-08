@@ -506,7 +506,7 @@ def _resolve_file_entries(
     with open(os.path.join(root, rel), "rb") as handle:
         for fqn, sd, idx in entries:
             chunk = _resolve_one_subarchive(root, rel, fqn, sd, handle)
-            offs = tuple(int(x) for x in (idx.offset or (0,)))
+            offs = tuple(int(x) for x in idx.offset) if idx.offset is not None else ()
             ts = sd_meta[fqn]
             shape = tuple(int(x) for x in ts.size)
             # Find the ChunkStorageMetadata whose offsets match idx.offset.
@@ -569,12 +569,17 @@ def _resolve_one_subarchive(root: str, rel: str, fqn: str, sd, handle: BinaryIO)
         file_size = zi.file_size
     handle.seek(int(sd.offset) + header_offset)
     lh = handle.read(30)
+    if len(lh) < 30:
+        msg = f"{fqn}: truncated zip local header"
+        raise io_error("read", msg, os.path.join(root, rel))
     nlen, elen = struct.unpack("<HH", lh[26:30])
     data_in_sub = header_offset + 30 + nlen + elen
     return (rel, int(sd.offset) + data_in_sub, file_size)
 
 
 def _resolve_span(index: PayloadIndex, file_path: str, start: int, end: int):
+    if end < start:
+        raise invalid("global_range", "negative range size")
     fp = index.files.get(file_path)
     if fp is None:
         raise invalid("global_range", f"unknown file {file_path}")
@@ -940,6 +945,8 @@ class DcpLoadSession(StorageLoadSession):
         return tuple(_file_identity(p) for p in sorted(paths))
 
     def _load_full(self):
+        if self.state != "open":
+            raise invalid("session", f"read on {self.state} session")
         if self.full is None:
             self.full = self._load_checked()
         return self.full
