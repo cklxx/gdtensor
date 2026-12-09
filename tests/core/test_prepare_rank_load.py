@@ -21,6 +21,7 @@ def _fixture(topology=(1, 2, 1, 2), kind="rank_multi"):
 def test_prepare_rank_load_reuses_validated_plan_once(monkeypatch):
     cview, sview, trace = _fixture()
     plan_mod = inspect.getmodule(inspect.unwrap(gio.prepare_rank_load))
+    assert plan_mod is not None
     calls = {"plan": 0, "validate": 0}
     real_plan = plan_mod._plan_load_compact
     real_validate = plan_mod._validate_compact_load
@@ -38,6 +39,7 @@ def test_prepare_rank_load_reuses_validated_plan_once(monkeypatch):
 
     prep = gio.prepare_rank_load(0, cview, sview)
     assert type(prep) is gb.Ok
+    assert prep.value is not None
     files, prepared = prep.value
     assert prepared is not None
     assert files == sorted(set(files))
