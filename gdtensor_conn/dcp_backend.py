@@ -475,14 +475,27 @@ class _DcpAccessor(DTensorDataAccessor):
             self._flat_u8[tensor_id] = view
         return view
 
+    def _read_direct_into(
+        self,
+        src: _DirectTensorSource,
+        slot: SlotPayload,
+        rel: int,
+        size: int,
+        dst: memoryview,
+    ) -> None:
+        if src.read_exact_box(slot.box, rel, size, dst):
+            return
+        intervals, prefix = self._byte_intervals(slot)
+        src.read_slot_bytes(intervals, prefix, rel, size, dst)
+
     def _read_slot_into(
         self, slot: SlotPayload, rel: int, size: int, dst: memoryview
     ) -> None:
-        intervals, prefix = self._byte_intervals(slot)
         src = self.full[slot.pos.tensor_id]
         if isinstance(src, _DirectTensorSource):
-            src.read_slot_bytes(intervals, prefix, rel, size, dst)
+            self._read_direct_into(src, slot, rel, size, dst)
             return
+        intervals, prefix = self._byte_intervals(slot)
         flat_u8 = self._tensor_bytes(slot.pos.tensor_id)
         _copy_tensor_slot_into(
             flat_u8, intervals, prefix, slot.itemsize, rel, size, dst
@@ -535,13 +548,13 @@ class _DcpAccessor(DTensorDataAccessor):
         if size == 0:
             call_buffer_callback(read_to_buffer, np.empty(0, dtype=np.uint8))
             return
-        intervals, prefix = self._byte_intervals(slot)
         src = self.full[slot.pos.tensor_id]
         if isinstance(src, _DirectTensorSource):
             out = np.empty(size, dtype=np.uint8)
-            src.read_slot_bytes(intervals, prefix, rel, size, memoryview(out))
+            self._read_direct_into(src, slot, rel, size, memoryview(out))
             call_buffer_callback(read_to_buffer, out)
             return
+        intervals, prefix = self._byte_intervals(slot)
         flat_u8 = self._tensor_bytes(slot.pos.tensor_id)
         isz = slot.itemsize
         i0 = int(np.searchsorted(prefix, rel, side="right")) - 1
