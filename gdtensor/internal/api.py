@@ -23,10 +23,10 @@ import numpy as np
 from ._strided import COPY_BATCH_BYTES, tile_chunks
 from .dtensor import metadata_only_table
 from .plan import (
-    _plan_load_compact,
+    _PreparedRankLoad,
     _plan_save_compact,
-    _validate_compact_load,
     _validate_compact_save,
+    _validated_load_plan,
 )
 from .ranges import CopyPlan, RangeFromComputeView, RangeFromStorageView
 from .result import Fail, as_error, catch, check_failed, invalid, must_ok
@@ -261,15 +261,24 @@ def d_tensors_view_rank_save(
 
 @catch
 def d_tensors_view_rank_load(
-    rank: int, compute_view: ComputeDTensorsView, storage_view: StorageDTensorsView
+    rank: int,
+    compute_view: ComputeDTensorsView,
+    storage_view: StorageDTensorsView,
+    *,
+    prepared: _PreparedRankLoad | None = None,
 ) -> Result[None]:
     if (
         type(compute_view) is not ComputeDTensorsView
         or type(storage_view) is not StorageDTensorsView
     ):
         raise invalid("views", "rank_load requires a compute view and a storage view")
-    plan = _plan_load_compact(rank, compute_view, storage_view)
-    _validate_compact_load(rank, compute_view, storage_view, plan)
+    if prepared is not None and type(prepared) is not _PreparedRankLoad:
+        raise invalid("prepared_load", "rank_load prepared handle has wrong type")
+    plan = (
+        prepared.resolve(rank, compute_view, storage_view)
+        if prepared is not None
+        else _validated_load_plan(rank, compute_view, storage_view)
+    )
     _log_plan("load", rank, plan)
     assert storage_view.begin_load is not None
     session = must_ok(storage_view.begin_load(storage_view, rank))

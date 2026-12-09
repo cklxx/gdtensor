@@ -6,6 +6,7 @@ from itertools import chain
 from operator import attrgetter, is_
 
 from ..tag import Box
+from .dtensor import NaiveDTensor
 
 
 class _UntrackedMetadata(Exception):
@@ -67,7 +68,13 @@ class MetadataSnapshot:
             getter = _field_values(cls)
             values = getter(obj)
             self._products.append((obj, cls, getter, values))
-            return values
+            # Snapshot live tensor handles by identity, traversing only the
+            # geometry used by the planner.
+            return (
+                (obj.global_tensor_meta, obj.placements, obj.mesh)
+                if cls is NaiveDTensor
+                else values
+            )
         raise _UntrackedMetadata
 
     @classmethod

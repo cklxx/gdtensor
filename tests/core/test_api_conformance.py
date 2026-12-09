@@ -162,7 +162,8 @@ def test_products_mixins_and_factories(name, fields):
         ("gdtensor.get_d_tensor", ["gd_tensor"]),
         ("gdtensor.reset_d_tensor", ["gd_tensor", "d_tensor"]),
         ("gdtensor.io.rank_save", ["rank", "compute_view", "storage_view"]),
-        ("gdtensor.io.rank_load", ["rank", "compute_view", "storage_view"]),
+        ("gdtensor.io.rank_load", ["rank", "compute_view", "storage_view", "prepared"]),
+        ("gdtensor.io.prepare_rank_load", ["rank", "compute_view", "storage_view"]),
         ("gdtensor.io.chain_load", ["rank", "read_chain"]),
         ("gdtensor.io.chain_save", ["rank", "write_chain"]),
         (

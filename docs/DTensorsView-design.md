@@ -2507,6 +2507,7 @@ class DTensorDataAccessor[RangeT](abc.ABC):
 |  | `gdtensor.Result` | `Result` |
 |  | `gdtensor.Error` | `Error` |
 | `io` | `gdtensor.io.rank_load` | `d_tensors_view_rank_load` |
+| `io` | `gdtensor.io.prepare_rank_load` | `prepare_rank_load` |
 | `io` | `gdtensor.io.rank_save` | `d_tensors_view_rank_save` |
 | `io` | `gdtensor.io.chain_load` | `d_tensors_view_rank_chain_load` |
 | `io` | `gdtensor.io.chain_save` | `d_tensors_view_rank_chain_save` |

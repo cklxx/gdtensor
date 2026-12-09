@@ -402,7 +402,8 @@ def test_compact_plan_rejects_whole_tensor_omission(tmp_path, monkeypatch, opera
     sv, _, source, _, _ = _column_shards(tmp_path, [3, 8])
     cv = source.view(0)
     executor = getattr(gio, f"rank_{operation}")
-    module = inspect.getmodule(inspect.unwrap(executor))
+    planner_entry = gio.prepare_rank_load if operation == "load" else executor
+    module = inspect.getmodule(inspect.unwrap(planner_entry))
     name = f"_plan_{operation}_compact"
     plan_for_rank = getattr(module, name)
     empty = plan_for_rank(2, cv, sv)
