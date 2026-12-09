@@ -567,6 +567,8 @@ def _validate_compact_load(rank, compute_view, storage_view, plan):
 
 
 def _validated_load_plan(rank, compute_view, storage_view):
+    if type(rank) is not int:
+        raise invalid("rank", "rank must be an integer")
     plan = _plan_load_compact(rank, compute_view, storage_view)
     _validate_compact_load(rank, compute_view, storage_view, plan)
     return plan
@@ -584,37 +586,38 @@ def _load_files(plan):
     return sorted({copy.file_path for copy in plan.transfers if copy.storage.size})
 
 
-@dataclass(frozen=True, slots=True)
-class _PreparedRankLoad:
-    rank: int
-    plan: _CopyPlan
-    compute_metadata: MetadataSnapshot
-    storage_metadata: MetadataSnapshot
-    storage_ids: tuple[str, ...]
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class PreparedRankLoad:
+    """Opaque handle returned by prepare_rank_load for the current transaction."""
 
-    def resolve(self, rank, compute, storage):
-        # Callers may rebind begin_load after preflight (e.g. via
-        # dataclasses.replace), copying tensor_ids while keeping table/layout.
+    _rank: int
+    _plan: _CopyPlan
+    _compute_ids: tuple[str, ...]
+    _storage_ids: tuple[str, ...]
+    _compute_metadata: MetadataSnapshot
+    _storage_metadata: MetadataSnapshot
+
+    def _resolve(self, rank, compute, storage):
         if (
-            rank != self.rank
-            or tuple(storage.tensor_ids) != self.storage_ids
-            or not self.compute_metadata.matches(
-                compute.tensor_ids, compute.d_tensor_table
-            )
-            or not self.storage_metadata.matches(
+            type(rank) is not int
+            or rank != self._rank
+            or tuple(compute.tensor_ids) != self._compute_ids
+            or tuple(storage.tensor_ids) != self._storage_ids
+            or not self._compute_metadata.matches(compute.d_tensor_table)
+            or not self._storage_metadata.matches(
                 storage.d_tensor_table, storage.physical_layout
             )
         ):
             raise invalid(
                 "prepared_load", "rank or tensor metadata changed after load preflight"
             )
-        return self.plan
+        return self._plan
 
 
 @catch
 def prepare_rank_load(
     rank: int, compute_view: ComputeDTensorsView, storage_view: StorageDTensorsView
-) -> Result[tuple[list[str], _PreparedRankLoad | None]]:
+) -> Result[tuple[list[str], PreparedRankLoad | None]]:
     """Return required files and a transaction-local plan for rank_load.
 
     Metadata outside the snapshot protocol keeps the ordinary replan path.
@@ -626,6 +629,9 @@ def prepare_rank_load(
         raise invalid(
             "views", "prepare_rank_load requires a compute view and a storage view"
         )
+    compute_ids = tuple(compute_view.tensor_ids)
+    storage_ids = tuple(storage_view.tensor_ids)
+    compute_metadata = MetadataSnapshot.capture(compute_view.d_tensor_table)
     plan = _validated_load_plan(rank, compute_view, storage_view)
     files = _load_files(plan)
     # The index builder already captured the entire storage metadata graph.
@@ -636,20 +642,13 @@ def prepare_rank_load(
         if hit is None or hit[0]() is not storage_view or hit[2] is not plan.index:
             return Ok((files, None))
         storage_metadata = hit[1]
-    compute_metadata = MetadataSnapshot.capture(
-        compute_view.tensor_ids, compute_view.d_tensor_table
-    )
     if compute_metadata is None:
         return Ok((files, None))
     return Ok(
         (
             files,
-            _PreparedRankLoad(
-                rank,
-                plan,
-                compute_metadata,
-                storage_metadata,
-                tuple(storage_view.tensor_ids),
+            PreparedRankLoad(
+                rank, plan, compute_ids, storage_ids, compute_metadata, storage_metadata
             ),
         )
     )

@@ -7,7 +7,7 @@ from .internal.api import (
     d_tensors_view_rank_load as rank_load,
     d_tensors_view_rank_save as rank_save,
 )
-from .internal.plan import prepare_rank_load
+from .internal.plan import PreparedRankLoad, prepare_rank_load
 from .internal.write_chain import (
     d_tensors_view_rank_chain_save as chain_save,
 )
@@ -20,6 +20,7 @@ from .internal.chain import (
 __all__ = [
     "rank_load",
     "prepare_rank_load",
+    "PreparedRankLoad",
     "rank_save",
     "chain_load",
     "chain_save",

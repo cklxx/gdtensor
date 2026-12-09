@@ -23,7 +23,7 @@ import numpy as np
 from ._strided import COPY_BATCH_BYTES, tile_chunks
 from .dtensor import metadata_only_table
 from .plan import (
-    _PreparedRankLoad,
+    PreparedRankLoad,
     _plan_save_compact,
     _validate_compact_save,
     _validated_load_plan,
@@ -265,17 +265,17 @@ def d_tensors_view_rank_load(
     compute_view: ComputeDTensorsView,
     storage_view: StorageDTensorsView,
     *,
-    prepared: _PreparedRankLoad | None = None,
+    prepared: PreparedRankLoad | None = None,
 ) -> Result[None]:
     if (
         type(compute_view) is not ComputeDTensorsView
         or type(storage_view) is not StorageDTensorsView
     ):
         raise invalid("views", "rank_load requires a compute view and a storage view")
-    if prepared is not None and type(prepared) is not _PreparedRankLoad:
+    if prepared is not None and type(prepared) is not PreparedRankLoad:
         raise invalid("prepared_load", "rank_load prepared handle has wrong type")
     plan = (
-        prepared.resolve(rank, compute_view, storage_view)
+        prepared._resolve(rank, compute_view, storage_view)
         if prepared is not None
         else _validated_load_plan(rank, compute_view, storage_view)
     )
