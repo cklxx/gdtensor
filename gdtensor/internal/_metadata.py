@@ -6,6 +6,7 @@ from itertools import chain
 from operator import attrgetter, is_
 
 from ..tag import Box
+from .dtensor import NaiveDTensor
 
 
 class _UntrackedMetadata(Exception):
@@ -14,6 +15,9 @@ class _UntrackedMetadata(Exception):
 
 @lru_cache(maxsize=None)
 def _field_values(cls):
+    if cls is NaiveDTensor:
+        # The planner uses geometry independently of the live tensor binding.
+        return attrgetter("global_tensor_meta", "placements", "mesh")
     names = tuple(field.name for field in fields(cls))
     if not names:
         return lambda obj: ()

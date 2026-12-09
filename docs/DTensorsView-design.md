@@ -177,6 +177,8 @@ DTensorRange =
 
 读写链按参数化类型 `DTensorsReadChain` / `DTensorsWriteChain` 在类型层面固定端视图方向与混合分段方向一致性；每一阶段的 `tensor_ids` 与 `global_tensor_meta` 前置条件分别放在 `d_tensors_view_rank_chain_load_plan` 和 `d_tensors_view_rank_chain_save_plan` 的 `Assert` 里（通过 `stages_of` 展开各阶段）；`global_tensor_meta_of` 从 `NamedDTensor` 取出全局 meta，naive 和 reshaped 两支都归到同一个全局 meta。取 `NamedDTensor` 时用 `tensor_order_value_of(d_tensor_table, tensor_id)` 得到列表下标，不能把 `tensor_id` 直接当 `named_d_tensors` 的下标。不带 plan 的 `d_tensors_view_rank_chain_load` / `d_tensors_view_rank_chain_save` 只执行。
 
+Python 调用方可在打开 session 前调用 `gdtensor.io.prepare_rank_load(rank, compute_view, storage_view)`。成功时返回 `Ok((files, prepared))`。`files` 是该 rank 将读取的文件路径，已排序并去重，可用于预取。`prepared` 是供本次事务复用已验证计划的不透明句柄 `gdtensor.io.PreparedRankLoad`。如果 `MetadataSnapshot` 无法跟踪任一侧的元数据，仍返回文件列表，句柄为 `None`。
+
 ### 5.3 偏移：payload 偏移 vs 文件偏移
 
 `RangeFromStorageView` 的偏移是 `contiguous_payload_offset`，不是 `file_offset`：
@@ -208,7 +210,7 @@ save：
 
 load：
 
-1. `plan = d_tensors_view_rank_load_plan(rank, compute_view, storage_view)`；
+1. `gdtensor.io.rank_load(rank, compute_view, storage_view, *, prepared=None)` 默认重新规划并校验；传入预检句柄时，先核对 rank、两侧的 tensor ID 顺序和元数据快照，再复用计划。替换张量表、修改 placements 或物理布局等会使句柄失效，此时在打开 session 前返回 `Err`。调用方可以通过 `replace(compute_view, data_accessor=...)` 和 `replace(storage_view, begin_load=...)` 重新绑定回调，也可以绑定或替换 `NaiveDTensor.torch_d_tensor`。
 2. `session = storage_view.begin_load(rank)`；begin 里读 header / metadata；
 3. 对每个 `(src, dst)`：`src` 是 storage range，`dst` 是 compute range；`storage_view.data_accessor.read_to_buffer(src)` 读，`compute_view.data_accessor.write_from_buffer(dst)` 写；
 4. `session.finish()`。
@@ -2507,6 +2509,8 @@ class DTensorDataAccessor[RangeT](abc.ABC):
 |  | `gdtensor.Result` | `Result` |
 |  | `gdtensor.Error` | `Error` |
 | `io` | `gdtensor.io.rank_load` | `d_tensors_view_rank_load` |
+| `io` | `gdtensor.io.prepare_rank_load` | `prepare_rank_load` |
+| `io` | `gdtensor.io.PreparedRankLoad` | Python 预检句柄（见 5.2） |
 | `io` | `gdtensor.io.rank_save` | `d_tensors_view_rank_save` |
 | `io` | `gdtensor.io.chain_load` | `d_tensors_view_rank_chain_load` |
 | `io` | `gdtensor.io.chain_save` | `d_tensors_view_rank_chain_save` |
