@@ -15,7 +15,6 @@ torch = pytest.importorskip("torch")
 import gdtensor.builder as gb
 import gdtensor.io as gio
 from gdtensor_conn import dcp_backend as db
-from gdtensor_conn._geometry import nonempty_columns
 from gdtensor_conn._layout import build_payload_index
 from gdtensor_conn.fabric import ComputeFabric
 from gdtensor_conn.formats import make_storage_view
@@ -272,7 +271,7 @@ def test_dcp_accessor_zero_copy_multi_interval_unaligned_and_release(tmp_path):
     assert session.full is None
 
     # Fallback tensor source still delivers a zero-copy pointer inside t_rep.
-    fb_acc = db._DcpAccessor("load", idx, session.stage, full={"rep": t_rep})
+    fb_acc = db._DcpAccessor("load", idx, full={"rep": t_rep})
     r_fb = fb_acc.read_to_buffer(
         srange(rep_path, rep_slot.contiguous_payload_offset, 8), capture
     )
@@ -340,24 +339,6 @@ def test_intervals_cover_exact_and_replicated_overlap(tmp_path):
     assert db._intervals_cover_exact([(0, 2), (3, 5)], 5) is False
     assert db._intervals_cover_exact([(0, 4)], 5) is False
 
-    # Truncated disk slot fails before full copy.
-    p1 = ParallelConfig(1, 1, 1)
-    m1 = compute_mesh(p1, 0)
-    r1 = gb.Replicate()
-    nd = gb.NamedDTensor(
-        "w", gb.NaiveDTensor(gb.GlobalTensorMeta([4], "F32", 4), [r1, r1, r1], m1)
-    )
-    stage = db._Stage(str(tmp_path))
-    rank = next(iter(nonempty_columns(nd)))
-    path = stage.path(gb.TensorComponentPos("w", rank))
-    import os
-
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as fh:
-        fh.write(b"\x00" * 5)
-    with pytest.raises(Exception, match="expected"):
-        db._assemble_tensor(nd, stage, on_disk=True)
-
 
 def test_compute_fabric_cached_prefix_column_shard_roundtrip(tmp_path):
     world = 2
@@ -389,9 +370,18 @@ def test_compute_fabric_cached_prefix_column_shard_roundtrip(tmp_path):
     dst = ComputeFabric(table).allocate()
     sv_load = storage_view(tmp_path, table, (1, 1, world), "single", "mirror", "distcp")
     run_ranks(world, lambda r: gio.rank_load(r, compute_view(table, dst, r), sv_load))
+    from types import SimpleNamespace
+
     for r in range(world):
         np.testing.assert_array_equal(dst.buffers[r]["proj"], src.buffers[r]["proj"])
         assert len(dst.intervals(r, "proj")) == 64
+        # Strided tile path bypasses per-row _locate_range/prefix; direct locate still caches it.
+        assert (r, "proj") not in dst._prefix
+        rng = SimpleNamespace(
+            global_tensor_id="proj", global_tensor_offset=r * 8 * 2, size=16
+        )
+        owner, _ = dst.locate(r, rng)
+        assert owner == r
         assert (r, "proj") in dst._prefix
 
 
@@ -684,3 +674,152 @@ def test_direct_reader_partial_table_scalar_empty_grad_and_nd_box_chunks(tmp_pat
         sd.relative_path = str((d_part / sd.relative_path).resolve())
     (d_part / ".metadata").write_bytes(pickle.dumps(md_abs))
     assert db.try_build_direct_sources(table, str(d_part)) is None
+
+
+def _box_table(p: ParallelConfig) -> gb.DTensorTable:
+    mesh = compute_mesh(p, 0)
+    r = gb.Replicate()
+    return gb.DTensorTable(
+        [
+            gb.NamedDTensor(
+                "col2d",
+                gb.NaiveDTensor(
+                    gb.GlobalTensorMeta([8, 16], "I32", 4),
+                    [r, r, gb.Shard(1)],
+                    mesh,
+                ),
+            ),
+            gb.NamedDTensor(
+                "inner3d",
+                gb.NaiveDTensor(
+                    gb.GlobalTensorMeta([2, 6, 16], "BF16", 2),
+                    [r, r, gb.Shard(2)],
+                    mesh,
+                ),
+            ),
+        ]
+    )
+
+
+def _run_dcp_save(root, table, p, src):
+    from gdtensor_conn.runner import save_threads
+
+    st = storage_table(table, p, "mirror")
+    lay = layout_builder("per_rank", st, p, "distcp", p.world)
+    res, _ = save_threads(table, st, lay, str(root), src, p.world, FileIO())
+    return res, st, lay
+
+
+def _run_dcp_load(root, save_st, save_lay, load_p):
+    from gdtensor_conn.runner import load_threads
+
+    load_table = _box_table(load_p)
+    dst = ComputeFabric(load_table).allocate()
+    res, _ = load_threads(
+        load_table, save_st, save_lay, str(root), dst, load_p.world, FileIO()
+    )
+    return res, dst
+
+
+def test_dcp_direct_read_exact_box_fast_path_and_reshard(tmp_path, monkeypatch):
+    from gdtensor_conn import _dcp_direct as dd
+    from gdtensor_conn import fabric as fab_mod
+
+    def forbid_locate(*_args, **_kwargs):
+        raise AssertionError("per-row ComputeFabric._locate_range must not run")
+
+    monkeypatch.setattr(fab_mod, "_locate_range", forbid_locate)
+
+    p4 = ParallelConfig(tp=4, dp=1, pp=1)
+    t4 = _box_table(p4)
+    col_full = torch.arange(8 * 16, dtype=torch.int32).reshape(8, 16)
+    in3_full = (
+        torch.arange(2 * 6 * 16, dtype=torch.float32)
+        .reshape(2, 6, 16)
+        .to(torch.bfloat16)
+    )
+    src = ComputeFabric(t4).allocate()
+    for r in range(4):
+        c_slice = col_full[:, r * 4 : (r + 1) * 4].contiguous()
+        i_slice = in3_full[:, :, r * 4 : (r + 1) * 4].contiguous()
+        src.buffers[r]["col2d"][:] = c_slice.view(torch.uint8).reshape(-1).numpy()
+        src.buffers[r]["inner3d"][:] = i_slice.view(torch.uint8).reshape(-1).numpy()
+
+    res_save, st4, lay4 = _run_dcp_save(tmp_path, t4, p4, src)
+    assert all(type(r) is gb.Ok for r in res_save.values()), res_save
+
+    def forbid_box_lookup(*_args, **_kwargs):
+        raise AssertionError("_box_lookup must not be called on exact-box loads")
+
+    monkeypatch.setattr(dd, "_box_lookup", forbid_box_lookup)
+
+    for load_tp in (4, 2, 8):
+        p_load = ParallelConfig(tp=load_tp, dp=1, pp=1)
+        res_load, dst = _run_dcp_load(tmp_path, st4, lay4, p_load)
+        assert all(type(r) is gb.Ok for r in res_load.values()), (load_tp, res_load)
+        step = 16 // load_tp
+        for r in range(load_tp):
+            want_c = (
+                col_full[:, r * step : (r + 1) * step]
+                .contiguous()
+                .view(torch.uint8)
+                .reshape(-1)
+                .numpy()
+            )
+            want_i = (
+                in3_full[:, :, r * step : (r + 1) * step]
+                .contiguous()
+                .view(torch.uint8)
+                .reshape(-1)
+                .numpy()
+            )
+            np.testing.assert_array_equal(dst.buffers[r]["col2d"], want_c)
+            np.testing.assert_array_equal(dst.buffers[r]["inner3d"], want_i)
+
+
+def test_dcp_direct_read_exact_box_fail_closed_and_buffered_close(tmp_path):
+    p4 = ParallelConfig(tp=4, dp=1, pp=1)
+    t4 = _box_table(p4)
+    col_full = torch.arange(8 * 16, dtype=torch.int32).reshape(8, 16)
+    in3_full = torch.zeros((2, 6, 16), dtype=torch.bfloat16)
+    src = ComputeFabric(t4).allocate()
+    for r in range(4):
+        c_slice = col_full[:, r * 4 : (r + 1) * 4].contiguous()
+        i_slice = in3_full[:, :, r * 4 : (r + 1) * 4].contiguous()
+        src.buffers[r]["col2d"][:] = c_slice.view(torch.uint8).reshape(-1).numpy()
+        src.buffers[r]["inner3d"][:] = i_slice.view(torch.uint8).reshape(-1).numpy()
+
+    res_save, _, _ = _run_dcp_save(tmp_path, t4, p4, src)
+    assert all(type(r) is gb.Ok for r in res_save.values()), res_save
+
+    srcs = db.try_build_direct_sources(t4, str(tmp_path))
+    assert srcs is not None
+    src_col = srcs["col2d"]
+    assert isinstance(src_col, db._DirectTensorSource)
+    buf = bytearray(8 * 4 * 4)
+
+    # Mismatched gshape, unknown box bounds, zero size, and out-of-range slice fail closed.
+    assert not src_col.read_exact_box(
+        ((16, 8), (0, 0), (8, 4)), 0, len(buf), memoryview(buf)
+    )
+    assert not src_col.read_exact_box(
+        ((8, 16), (0, 0), (8, 8)), 0, len(buf), memoryview(buf)
+    )
+    assert not src_col.read_exact_box(((8, 16), (0, 0), (8, 4)), 0, 0, memoryview(b""))
+    assert not src_col.read_exact_box(
+        ((8, 16), (0, 0), (8, 4)), -1, 4, memoryview(buf[:4])
+    )
+    assert not src_col.read_exact_box(
+        ((8, 16), (0, 0), (8, 4)), 4, len(buf), memoryview(buf)
+    )
+
+    # Multi-box fallback through _read_nd uses buffered handles and closes them all.
+    full_out = bytearray(col_full.numel() * 4)
+    src_col.read_global_bytes(0, len(full_out), memoryview(full_out))
+    want = col_full.reshape(-1).view(torch.uint8).numpy().tobytes()
+    assert bytes(full_out) == want
+    handles = list(src_col.pool._handles)
+    assert any(isinstance(h, io.BufferedReader) for h in handles)
+    db.close_direct_sources(srcs)
+    assert src_col.pool._closed and not src_col.pool._handles
+    assert all(h.closed for h in handles)

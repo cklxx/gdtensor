@@ -143,11 +143,26 @@ def test_row_shard_get_file_offset_pread_byte_exact(tmp_path, shape, axis):
         assert got == want, (r, off)
 
 
+def _save_full_nodist(table, root):
+    """Save full unsharded tensors via torch dcp_save(no_dist=True) to produce
+    single full-tensor chunks where inner-axis shards are strided on disk."""
+    from torch.distributed.checkpoint import save as dcp_save
+
+    state = {}
+    for nd in table.named_d_tensors:
+        meta = gb.global_tensor_meta_of(nd)
+        shape = tuple(meta.global_shape)
+        state[nd.global_tensor_id] = torch.arange(
+            int(np.prod(shape)), dtype=torch.float32
+        ).reshape(shape)
+    dcp_save(state, checkpoint_id=str(root), no_dist=True)
+
+
 def test_col_shard_get_file_offset_must_raise_invalidarg(tmp_path):
     table = _table([("c", (2, 4), "F32", 4, 1)])
     root = tmp_path / "ck"
     root.mkdir()
-    points, values, bases = _save_roundtrip(table, root)
+    _save_full_nodist(table, root)
     sessions = _open_load_session(table, root)
     for r in range(WORLD):
         res = sessions[r].get_file_offset(gb.TensorComponentPos("c", r))
@@ -163,7 +178,7 @@ def test_strided_3d_get_file_offset_must_raise_invalidarg(tmp_path):
     table = _table([("t", (3, 4, 11), "F32", 4, 1)])
     root = tmp_path / "ck"
     root.mkdir()
-    points, values, bases = _save_roundtrip(table, root)
+    _save_full_nodist(table, root)
     sessions = _open_load_session(table, root)
     for r in range(WORLD):
         res = sessions[r].get_file_offset(gb.TensorComponentPos("t", r))
@@ -171,6 +186,28 @@ def test_strided_3d_get_file_offset_must_raise_invalidarg(tmp_path):
         assert (
             "Invalid" in type(res.value).__name__ or "invalid" in str(res.value).lower()
         )
+
+
+def test_col_shard_parallel_dcp_save_get_file_offset_pread_byte_exact(tmp_path):
+    """Parallel zero-staging DcpSaveSession writes packed per-slot chunks, so a
+    column-sharded slot is contiguous inside its own chunk and get_file_offset
+    returns Ok with byte-exact pread (matching real multi-rank gloo DCP)."""
+    table = _table([("c", (2, 4), "F32", 4, 1)])
+    root = tmp_path / "ck"
+    root.mkdir()
+    points, values, bases = _save_roundtrip(table, root)
+    sessions = _open_load_session(table, root)
+    for r in range(WORLD):
+        res = sessions[r].get_file_offset(gb.TensorComponentPos("c", r))
+        assert type(res).__name__ == "Ok", (r, res)
+        off = int(res.value)
+        rel, _ = bases["c"]
+        want_idx = np.asarray(points[r]["c"]).reshape(-1)
+        with open(root / rel, "rb") as h:
+            h.seek(off)
+            got = h.read(want_idx.size * 4)
+        want = values["c"].reshape(-1)[want_idx].view(np.uint8).tobytes()
+        assert got == want, (r, off)
 
 
 def test_rank_load_still_correct_through_public_path(tmp_path):

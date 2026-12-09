@@ -67,7 +67,7 @@ def row_major_strides(shape: Tuple[int, ...]) -> Tuple[int, ...]:
     return tuple(strides)
 
 
-def read_exact_into(handle: io.RawIOBase | io.BufferedReader, view: memoryview) -> int:
+def read_exact_into(handle: io.RawIOBase | io.BufferedIOBase, view: memoryview) -> int:
     total = 0
     while total < len(view):
         n = handle.readinto(view[total:])
@@ -237,23 +237,27 @@ def _advise_sequential(fd: int) -> None:
         pass
 
 
-def _close_quietly(fh: io.FileIO) -> None:
+def _close_quietly(fh: io.IOBase) -> None:
     try:
         fh.close()
     except OSError:
         pass
 
 
+_BUFFERED_READ_BYTES = 1 << 20
+_SMALL_ND_READ_LIMIT = 65536
+
+
 class _FdPool:
-    """Per-thread unbuffered read handles closed together on session finish."""
+    """Per-thread read handles closed together on session finish."""
 
     def __init__(self) -> None:
         self._local = threading.local()
         self._lock = threading.Lock()
-        self._handles: List[io.FileIO] = []
+        self._handles: List[io.IOBase] = []
         self._closed = False
 
-    def _register(self, fh: io.FileIO, path: str) -> None:
+    def _register(self, fh: io.IOBase, path: str) -> None:
         with self._lock:
             closed = self._closed
             closed or self._handles.append(fh)
@@ -276,6 +280,25 @@ class _FdPool:
         self._register(fh, path)
         cache[path] = fh
         return fh
+
+    def get_buffered(self, path: str) -> io.BufferedIOBase:
+        if self._closed:
+            raise io_error("read", "DCP load session already finished", path)
+        cache: Optional[Dict[str, io.BufferedIOBase]] = getattr(
+            self._local, "bfds", None
+        )
+        if cache is None:
+            cache = {}
+            self._local.bfds = cache
+        bfh = cache.get(path)
+        if bfh is not None and not bfh.closed:
+            return bfh
+        raw = io.FileIO(path, "rb")
+        _advise_sequential(raw.fileno())
+        bfh = io.BufferedReader(raw, buffer_size=_BUFFERED_READ_BYTES)
+        self._register(bfh, path)
+        cache[path] = bfh
+        return bfh
 
     def close(self) -> None:
         with self._lock:
@@ -308,9 +331,11 @@ class _BoxChunk:
     inner: int
 
 
-def _read_from_file(pool: _FdPool, path: str, file_off: int, dst: memoryview) -> None:
+def _read_from_file(
+    pool: _FdPool, path: str, file_off: int, dst: memoryview, *, buffered: bool = False
+) -> None:
     try:
-        fh = pool.get(path)
+        fh = pool.get_buffered(path) if buffered else pool.get(path)
         fh.seek(file_off)
         got = read_exact_into(fh, dst)
     except (OSError, ValueError) as exc:
@@ -363,6 +388,7 @@ class _DirectTensorSource:
         flat_chunks: Tuple[_FlatChunk, ...],
         flat_starts: Tuple[int, ...],
         box_chunks: Tuple[_BoxChunk, ...],
+        gshape: Tuple[int, ...] = (),
     ) -> None:
         self.pool = pool
         self.itemsize = itemsize
@@ -370,6 +396,40 @@ class _DirectTensorSource:
         self.flat_chunks = flat_chunks
         self.flat_starts = flat_starts
         self.box_chunks = box_chunks
+        self.gshape = gshape
+        self.box_by_bounds: Dict[
+            Tuple[Tuple[int, ...], Tuple[int, ...]], Tuple[_BoxChunk, int]
+        ] = {(b.offs, b.ends): (b, prod(b.sizes) * itemsize) for b in box_chunks}
+
+    def read_exact_box(
+        self,
+        box: Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
+        rel: int,
+        size: int,
+        dst: memoryview,
+    ) -> bool:
+        """Fast path: when a storage slot's hyper-rectangle ``[lo, hi)`` in
+        ``gshape`` matches one on-disk ``_BoxChunk`` identically, stream
+        ``[rel, rel + size)`` in a single contiguous ``readinto`` syscall."""
+        if not self.box_by_bounds or size == 0:
+            return False
+        slot_gshape, lo, hi = box
+        if slot_gshape != self.gshape:
+            return False
+        hit = self.box_by_bounds.get((lo, hi))
+        if hit is None:
+            return False
+        chunk, chunk_nbytes = hit
+        if rel < 0 or rel + size > chunk_nbytes:
+            return False
+        _read_from_file(
+            self.pool,
+            chunk.path,
+            chunk.data_base + rel,
+            dst,
+            buffered=(size < _SMALL_ND_READ_LIMIT),
+        )
+        return True
 
     def read_global_bytes(self, g_lo: int, size: int, dst: memoryview) -> None:
         if size == 0:
@@ -407,7 +467,13 @@ class _DirectTensorSource:
             box, lf, avail_elems = _box_lookup(self.box_chunks, self.g_strides, elem)
             take = min(avail_elems * isz - sub, size - pos)
             file_off = box.data_base + lf * isz + sub
-            _read_from_file(self.pool, box.path, file_off, dst[pos : pos + take])
+            _read_from_file(
+                self.pool,
+                box.path,
+                file_off,
+                dst[pos : pos + take],
+                buffered=(take < _SMALL_ND_READ_LIMIT),
+            )
             cur += take
             pos += take
 
@@ -715,7 +781,9 @@ def _build_tensor_source(
     entries: List[Tuple[str, int, Tuple[int, ...], Tuple[int, ...]]],
 ) -> _DirectTensorSource:
     if not entries:
-        return _DirectTensorSource(pool, plan.itemsize, plan.g_strides, (), (), ())
+        return _DirectTensorSource(
+            pool, plan.itemsize, plan.g_strides, (), (), (), plan.gshape
+        )
     if plan.all_flat:
         chunks = []
         for path, base, offs, csz in entries:
@@ -725,7 +793,7 @@ def _build_tensor_source(
         chunks.sort(key=lambda c: c.byte_lo)
         starts = tuple(c.byte_lo for c in chunks)
         return _DirectTensorSource(
-            pool, plan.itemsize, plan.g_strides, tuple(chunks), starts, ()
+            pool, plan.itemsize, plan.g_strides, tuple(chunks), starts, (), plan.gshape
         )
     boxes = tuple(
         _BoxChunk(
@@ -739,7 +807,9 @@ def _build_tensor_source(
         )
         for path, base, offs, csz in entries
     )
-    return _DirectTensorSource(pool, plan.itemsize, plan.g_strides, (), (), boxes)
+    return _DirectTensorSource(
+        pool, plan.itemsize, plan.g_strides, (), (), boxes, plan.gshape
+    )
 
 
 def _group_plans_by_file(plans: List[_TensorPlan]) -> Dict[str, List]:
