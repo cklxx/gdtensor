@@ -3,19 +3,21 @@
 from dataclasses import dataclass, field
 
 from gdtensor.builder import (
+    InvalidArgumentError,
+    NotFoundError,
     TensorComponentPos,
     global_tensor_meta_of,
     leader_tensor_component_pos_of,
 )
 from ._geometry import Ownership, itemsize_of, nonempty_columns, tensor_shape
-from ._result import invalid, not_found
+from ._result import Fail, invalid, not_found
 
 
 def pos_key(pos):
     return pos.tensor_id, pos.rank
 
 
-@dataclass
+@dataclass(slots=True)
 class SlotPayload:
     pos: TensorComponentPos
     tensor_order: int
@@ -36,7 +38,7 @@ class SlotPayload:
         return self.ownership.intervals
 
 
-@dataclass
+@dataclass(slots=True)
 class FilePayload:
     path: str
     leader: TensorComponentPos
@@ -49,7 +51,7 @@ class FilePayload:
         return self.size
 
 
-@dataclass
+@dataclass(slots=True)
 class PayloadIndex:
     files: dict
     slots: dict
@@ -97,7 +99,26 @@ def _file_payload(layout, pos, files, paths, by_identity):
     return fp
 
 
+def _py_conn_cols_and_itemsize(nd):
+    meta = global_tensor_meta_of(nd)
+    tensor_shape(meta)
+    return nonempty_columns(nd), itemsize_of(meta)
+
+
 def build_payload_index(table, layout):
+    from gdtensor._native import bind_conn_types
+
+    cpp = bind_conn_types(Ownership, Fail, InvalidArgumentError, NotFoundError)
+    if cpp is not None:
+        return cpp.conn_build_payload_index(
+            table,
+            layout,
+            SlotPayload,
+            FilePayload,
+            PayloadIndex,
+            leader_tensor_component_pos_of,
+            _py_conn_cols_and_itemsize,
+        )
     geometry = []
     for nd in table.named_d_tensors:
         meta = global_tensor_meta_of(nd)

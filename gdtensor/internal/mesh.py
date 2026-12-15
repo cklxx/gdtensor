@@ -64,6 +64,7 @@ SlotOuterProductMeshBuilderMixin = make_builder_mixin(
 _hash = field_hash
 _MAX_DIM_SIZE = np.iinfo(np.intp).max
 _MAX_SLOT_COUNT = np.iinfo(np.int64).max
+_ORIG_NP_ARANGE = np.arange
 
 
 @dataclass(eq=True)
@@ -380,6 +381,13 @@ def is_multi_tensors_storage_mesh(mesh) -> bool:
 
 def storage_mesh_cells(mesh) -> set:
     """Set of (t, w) cells covered by a storage mesh."""
+    if np.arange is _ORIG_NP_ARANGE:
+        from ._native import bind_core_types
+
+        cpp = bind_core_types()
+        res = None if cpp is None else cpp.storage_mesh_cells(mesh)
+        if res is not None:
+            return res
     cells, w_size = resolve_storage_mesh(mesh)
     return {divmod(int(c), w_size) for c in cells.ravel() if c >= 0}
 

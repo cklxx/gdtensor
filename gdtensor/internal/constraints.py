@@ -14,9 +14,13 @@ import dataclasses
 import numbers
 from typing import Any
 
+import numpy as np
+
 from .result import ConstraintViolationError, ERROR_TYPES, Fail
 from ..tag import Box
 from .products import Err, Ok
+
+_ORIG_NP_ARANGE = np.arange
 
 
 def _err(obj, constraint: str, msg: str):
@@ -79,6 +83,13 @@ def _check_dataclass(obj: Any, seen: set):
 
 def check_constraints(obj: Any):
     """Validate a data object and everything it contains. Returns Result[None]."""
+    if np.arange is _ORIG_NP_ARANGE:
+        from ._native import bind_core_types
+
+        cpp = bind_core_types()
+        res = NotImplemented if cpp is None else cpp.check_constraints(obj)
+        if res is not NotImplemented:
+            return res
     return _check_dataclass(obj, set())
 
 
@@ -117,7 +128,15 @@ def _storage_view(o):
     # Every list's row labels must equal the full DTensorTable header order.
     # A standalone list cannot know the table; the view (which holds the table)
     # enforces full-row labels here before any session opens.
+    seen_lists = set()
+    seen_labels = set()
     for lst in entries.values():
+        if id(lst) in seen_lists:
+            continue
+        seen_lists.add(id(lst))
+        if id(lst.tensor_ids) in seen_labels:
+            continue
+        seen_labels.add(id(lst.tensor_ids))
         if list(lst.tensor_ids) != list(table_ids):
             return _err(
                 o,

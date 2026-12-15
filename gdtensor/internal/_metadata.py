@@ -76,6 +76,11 @@ class MetadataSnapshot:
 
     @classmethod
     def capture(cls, *roots):
+        from ._native import bind_core_types
+
+        cpp = bind_core_types()
+        if cpp is not None:
+            return cpp.capture_snapshot(*roots)
         try:
             return cls(*roots)
         except (_UntrackedMetadata, AttributeError):

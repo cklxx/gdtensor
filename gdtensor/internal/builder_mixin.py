@@ -51,10 +51,22 @@ def _freeze(v):
     return v
 
 
+_CPP_MOD = None
+_CPP_CHECKED = False
+
+
 def field_hash(self) -> int:
     """Hash a product data class by its fields (C.2: products are dict keys)."""
+    global _CPP_MOD, _CPP_CHECKED
+    if not _CPP_CHECKED:
+        from .._native import get_cpp
+
+        _CPP_MOD = get_cpp()
+        _CPP_CHECKED = True
     cls = type(self)
     names = _compared_field_names(cls)
+    if _CPP_MOD is not None:
+        return _CPP_MOD.fast_field_hash(self, names)
     return hash((cls,) + tuple(_freeze(getattr(self, name)) for name in names))
 
 

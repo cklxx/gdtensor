@@ -16,6 +16,20 @@ def normalized_shape(shape):
     return dims
 
 
+_CPP_BOX_MOD = None
+_CPP_BOX_CHECKED = False
+
+
+def _cpp_strided():
+    global _CPP_BOX_MOD, _CPP_BOX_CHECKED
+    if not _CPP_BOX_CHECKED:
+        from ._native import bind_core_types
+
+        _CPP_BOX_MOD = bind_core_types()
+        _CPP_BOX_CHECKED = True
+    return _CPP_BOX_MOD
+
+
 @dataclass(frozen=True, slots=True)
 class Box:
     shape: tuple[int, ...]
@@ -36,6 +50,10 @@ class Box:
         return prod(max(0, extent) for extent in self.extents)
 
     def intersect(self, other: "Box") -> "Box | None":
+        cpp = _cpp_strided()
+        res = cpp.box_intersect(self, other) if cpp is not None else NotImplemented
+        if res is not NotImplemented:
+            return res
         lo = tuple(max(a, b) for a, b in zip(self.lo, other.lo))
         hi = tuple(min(a, b) for a, b in zip(self.hi, other.hi))
         if any(a >= b for a, b in zip(lo, hi)):

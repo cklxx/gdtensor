@@ -10,9 +10,8 @@ Terms:
 
 from __future__ import annotations
 
-from functools import cached_property
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -55,11 +54,27 @@ PhysicalLayoutTableBuilderMixin = make_builder_mixin(
 )
 
 
+_CPP_POS_MOD = None
+_CPP_POS_CHECKED = False
+
+
+def _pos_hash(self) -> int:
+    global _CPP_POS_MOD, _CPP_POS_CHECKED
+    if not _CPP_POS_CHECKED:
+        from .._native import get_cpp
+
+        _CPP_POS_MOD = get_cpp()
+        _CPP_POS_CHECKED = True
+    if _CPP_POS_MOD is not None:
+        return _CPP_POS_MOD.fast_pos_hash(self)
+    return field_hash(self)
+
+
 @dataclass(eq=True)
 class TensorComponentPos(TensorComponentPosBuilderMixin):
     tensor_id: str = ""
     rank: int = 0
-    __hash__ = field_hash
+    __hash__ = _pos_hash
 
     def check_constraints(self):
         return _cc(self)
@@ -120,6 +135,13 @@ def disjoint_cells(by_mesh):
 
 def list_cells(lst: DisjointStorageMeshList) -> List[Tuple[int, int]]:
     """Sorted (row, column) cells of a list; meshes must be multi-tensor and disjoint."""
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        res = cpp.list_cells(lst)
+        if res is not NotImplemented:
+            return res
     return sorted(disjoint_cells(_labeled_mesh_cells(lst)))
 
 
@@ -141,6 +163,13 @@ def leader_tensor_component_pos_of(
     disjoint_storage_meshes: DisjointStorageMeshList,
 ) -> TensorComponentPos:
     """Canonical key: the smallest (row, column) cell in table order."""
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        res = cpp.leader_pos(disjoint_storage_meshes)
+        if res is not NotImplemented:
+            return res
     cells = disjoint_cells(_labeled_mesh_cells(disjoint_storage_meshes))
     return leader_from_cell(disjoint_storage_meshes, min(cells, default=None))
 
@@ -183,7 +212,7 @@ def file_path_of(
 # ------------------------------------------------------------- payload maps (internal)
 
 
-@dataclass
+@dataclass(slots=True)
 class SlotPayload:
     pos: TensorComponentPos
     tensor_order: int
@@ -191,24 +220,40 @@ class SlotPayload:
     itemsize: int
     contiguous_payload_offset: int  # bytes, inside its file
     nbytes: int
+    _intervals_cache: Optional[np.ndarray] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
-    @cached_property
+    @property
     def intervals(self) -> np.ndarray:
-        return box_to_intervals(self.box.shape, self.box.lo, self.box.hi)
+        iv = self._intervals_cache
+        if iv is None:
+            iv = box_to_intervals(self.box.shape, self.box.lo, self.box.hi)
+            self._intervals_cache = iv
+        return iv
 
 
-@dataclass
+@dataclass(slots=True)
 class FilePayload:
     path: str
     leader: TensorComponentPos
     slots: List[SlotPayload] = field(default_factory=list)
+    _payload_size_cache: Optional[Tuple[int, int]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
-    @cached_property
+    @property
     def payload_size(self) -> int:
-        return sum(s.nbytes for s in self.slots)
+        cached = self._payload_size_cache
+        cur_len = len(self.slots)
+        if cached is not None and cached[0] == cur_len:
+            return cached[1]
+        total = sum(s.nbytes for s in self.slots)
+        self._payload_size_cache = (cur_len, total)
+        return total
 
 
-@dataclass
+@dataclass(slots=True)
 class PayloadIndex:
     """Derived, deterministic view of a layout: file -> ordered slots."""
 
@@ -234,6 +279,11 @@ def grouped_lists(layout: PhysicalLayoutTable) -> List[_ListGroup]:
     hash is kept on a list or across calls; nothing here can mutate a list
     while the call runs.
     """
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.grouped_lists(layout)
     by_identity: Dict[int, _ListGroup] = {}
     by_value: Dict[DisjointStorageMeshList, _ListGroup] = {}
     for pos, lst in layout.tensor_entries.items():
@@ -257,9 +307,25 @@ def unique_lists(
     keys are ordered by DTensorTable header row of their tensor_id, then by
     rank. This is independent of dict insertion order or file row order.
     """
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.unique_lists(layout, table)
+    id_to_order: Dict[str, int] = {}
+    for i, nd in enumerate(table.named_d_tensors):
+        id_to_order.setdefault(nd.global_tensor_id, i)
     leaders: Dict[TensorComponentPos, DisjointStorageMeshList] = {}
     for lst, positions in grouped_lists(layout):
-        leader = min(positions, key=lambda p: (order_of(table, p.tensor_id), p.rank))
+        leader = min(
+            positions,
+            key=lambda p: (
+                id_to_order[p.tensor_id]
+                if p.tensor_id in id_to_order
+                else order_of(table, p.tensor_id),
+                p.rank,
+            ),
+        )
         if leader in leaders and leaders[leader] != lst:
             raise invalid("tensor_entries", "different physical lists share a leader")
         leaders[leader] = lst
@@ -295,9 +361,27 @@ def _path_record(paths, lst):
     raise not_found("file_paths", "leader", "physical list has no file path")
 
 
+def _py_storage_columns_and_itemsize(nd):
+    cols, disjoint = storage_columns(nd)
+    return cols, disjoint, itemsize_of(global_tensor_meta_of(nd))
+
+
 def build_payload_index(
     table: DTensorTable, layout: PhysicalLayoutTable
 ) -> PayloadIndex:
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.build_payload_index(
+            table,
+            layout,
+            SlotPayload,
+            FilePayload,
+            PayloadIndex,
+            _py_storage_columns_and_itemsize,
+            list_cells,
+        )
     files: Dict[str, FilePayload] = {}
     slots: Dict[TensorComponentPos, Tuple[str, SlotPayload]] = {}
     geometry = [storage_columns(nd) for nd in table.named_d_tensors]

@@ -396,6 +396,11 @@ def _cells_to_meshes(
     base = SlotOuterProductMesh(
         ArrangedMesh(TensorCount(n_tensors)), ArrangedMesh(WorldSize(world))
     )
+    from gdtensor._native import get_cpp
+
+    cpp = get_cpp()
+    if cpp is not None and cells:
+        return cpp.cells_to_meshes(cells, base, Slice, SlicedMesh)
     by_row: Dict[int, List[int]] = {}
     for t, w in cells:
         by_row.setdefault(t, []).append(w)
