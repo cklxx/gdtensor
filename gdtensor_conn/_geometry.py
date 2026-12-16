@@ -1,9 +1,9 @@
 """Interpret public mesh metadata for simulated memory and file headers."""
 
-from dataclasses import dataclass
-from functools import cached_property
+from dataclasses import dataclass, field
 from itertools import product
 from math import prod
+from typing import Optional
 
 import numpy as np
 
@@ -16,8 +16,9 @@ from gdtensor.builder import (
     ReshapedMesh,
     SlicedMesh,
 )
-from gdtensor.builder import Partial, Shard
-from ._result import invalid
+from gdtensor.builder import InvalidArgumentError, NotFoundError, Partial, Shard
+from gdtensor._native import bind_conn_types, get_cpp
+from ._result import Fail, invalid
 
 
 def naive_of(nd):
@@ -26,10 +27,20 @@ def naive_of(nd):
 
 
 def tensor_ids_of(table):
+    cpp = get_cpp()
+    if cpp is not None:
+        return cpp.tensor_ids_of(table.named_d_tensors)
     return [nd.global_tensor_id for nd in table.named_d_tensors]
 
 
 def named_of(table, tensor_id):
+    cpp = get_cpp()
+    if cpp is not None:
+        try:
+            idx = cpp.table_order_of(table, tensor_id)
+            return table.named_d_tensors[idx]
+        except Exception:
+            pass
     return next(nd for nd in table.named_d_tensors if nd.global_tensor_id == tensor_id)
 
 
@@ -84,6 +95,9 @@ def _mesh(mesh):
     raise invalid("mesh", f"unsupported mesh {type(mesh).__name__}")
 
 
+_ORIG_MESH = _mesh
+
+
 def participants_of(nd, side):
     return sorted(int(rank) for rank in _mesh(naive_of(nd).mesh).ravel() if rank >= 0)
 
@@ -127,8 +141,15 @@ def owned_intervals(nd, side, participant):
     return _box_intervals(tensor_shape(naive_of(nd).global_tensor_meta), box)
 
 
+def _bind_conn():
+    return bind_conn_types(Ownership, Fail, InvalidArgumentError, NotFoundError)
+
+
 def _box_intervals(shape, box):
     lo, hi = box
+    cpp = _bind_conn()
+    if cpp is not None:
+        return cpp.box_to_intervals(shape, lo, hi)
     if any(left == right for left, right in zip(lo, hi)):
         return np.empty((0, 2), dtype=np.int64)
     if not shape:
@@ -146,19 +167,28 @@ def _box_intervals(shape, box):
 
 
 def iv_total(intervals):
+    cpp = _bind_conn()
+    if cpp is not None:
+        return cpp.iv_total(intervals)
     return int((intervals[:, 1] - intervals[:, 0]).sum())
 
 
 def iv_prefix(intervals, points):
+    cpp = _bind_conn()
+    if cpp is not None:
+        return cpp.iv_prefix(intervals, points)
     lengths = intervals[:, 1] - intervals[:, 0]
     prefix = np.concatenate(([0], np.cumsum(lengths)))
     index = np.searchsorted(intervals[:, 0], points, side="right") - 1
     return prefix[index] + points - intervals[index, 0]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Ownership:
     box: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]
+    _intervals_cache: Optional[np.ndarray] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self):
         shape, lo, hi = self.box
@@ -173,10 +203,14 @@ class Ownership:
         _, lo, hi = self.box
         return prod(b - a for a, b in zip(lo, hi))
 
-    @cached_property
-    def intervals(self):
-        shape, lo, hi = self.box
-        return _box_intervals(shape, (lo, hi))
+    @property
+    def intervals(self) -> np.ndarray:
+        cached = self._intervals_cache
+        if cached is None:
+            shape, lo, hi = self.box
+            cached = _box_intervals(shape, (lo, hi))
+            object.__setattr__(self, "_intervals_cache", cached)
+        return cached
 
 
 def box_linear_bounds(box):
@@ -191,6 +225,11 @@ def box_linear_bounds(box):
 
 
 def nonempty_columns(nd):
+    cpp = _bind_conn()
+    if cpp is not None and _mesh is _ORIG_MESH:
+        res = cpp.conn_nonempty_columns(nd)
+        if res is not NotImplemented:
+            return res
     naive = naive_of(nd)
     shape = tensor_shape(naive.global_tensor_meta)
     cells = _mesh(naive.mesh)
